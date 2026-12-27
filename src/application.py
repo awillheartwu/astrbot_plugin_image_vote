@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional, Sequence, Union
 
 from .config import VoteConfig
-from .character_service import character_layout, character_of, select_character_images
+from .character_service import assign_characters, character_key, character_layout, character_of, select_character_images
 from .ai_summary_service import AiSummaryService, build_summary_statistics
 from .logging_utils import get_logger
 from .maintenance import owned_temporary_directory
@@ -24,8 +24,9 @@ from .models import (
 from .path_guard import PathGuard
 from .persistence import SQLiteStore
 from .project_service import ProjectService
+from .project_scanner import source_key
 from .reply_resolver import ReplyPayload
-from .session_manager import SessionAlreadyActiveError, SessionManager, SessionNotFoundError
+from .session_manager import SessionAlreadyActiveError, SessionManager, SessionNotFoundError, require_origin, same_origin
 from .report_generator import CleanupResult, PLUGIN_NAME, REPORT_MARKER, ReportCleanupService
 from .report_activity import ReportActivity
 from .statistics_service import calculate_statistics
@@ -87,7 +88,8 @@ class VoteApplication:
         self._range_warned: set = set()
         self.vote_activity = VoteActivity()
 
-    async def prepare_session(self, group_id: str, umo: str, project_name: str) -> Session:
+    async def prepare_session(self, group_id: str, umo: str, project_name: str, preheat=None,
+                              gender_filter="all", interval_seconds=None) -> Session:
         if self.config.allowed_group_ids and group_id not in self.config.allowed_group_ids:
             raise PermissionError("group is not allowed to use image voting")
         if await self.sessions.active_for_group(group_id) is not None:
@@ -97,15 +99,25 @@ class VoteApplication:
         snapshot = self.projects.inspect(project_name, recursive)
         if not snapshot.candidates:
             raise ValueError("project contains no supported images")
+        if preheat is not None:
+            preheat.validate(snapshot)
+        assigned = assign_characters(snapshot.candidates)
+        bindings = {item.session_character_id: preheat.bindings[source_key(original)]
+                    for original, item in zip(snapshot.candidates, assigned)} if preheat else {}
+        if gender_filter != "all":
+            assigned = tuple(item for item in assigned
+                             if bindings[item.session_character_id].get("gender") == gender_filter)
+            if not assigned:
+                raise ValueError("筛选后没有可用角色")
         selected = select_character_images(
-            snapshot.candidates, self.config.max_images_per_character, self.config.random_select_character_images,
+            assigned, self.config.max_images_per_character, self.config.random_select_character_images,
         )
         output_root = Path(self.config.output_root).expanduser()
         output_root.mkdir(parents=True, exist_ok=True)
         if not output_root.is_dir() or not os.access(str(output_root), os.W_OK):
             raise PermissionError("output directory is not writable")
         session_id = uuid.uuid4().hex
-        interval_seconds = int(options.get("interval_seconds") or self.config.default_interval_seconds)
+        interval_seconds = int(interval_seconds or options.get("interval_seconds") or self.config.default_interval_seconds)
         session = Session(
             id=session_id,
             short_id=secrets.token_hex(4).upper(),
@@ -119,34 +131,23 @@ class VoteApplication:
             score_min=self.config.score_min,
             score_max=self.config.score_max,
             candidate_count=len(selected),
-            character_count=len({character_of(item) for item in selected}),
+            preheat_frozen=preheat is not None,
+            work_id=preheat.work_id if preheat else None,
+            external_work_id=preheat.external_work_id if preheat else None,
+            character_count=len({character_key(item) for item in selected}),
             created_at=utc_now(),
             time_routing=True,
             vote_policy=self.config.same_user_vote_policy,
             image_selection=ImageSelectionSnapshot(
-                original_count=len(snapshot.candidates),
-                character_counts=dict(Counter(character_of(item) for item in snapshot.candidates)),
+                original_count=len(assigned),
+                character_counts=dict(Counter(character_key(item) for item in assigned)),
                 maximum=self.config.max_images_per_character,
                 random_select=self.config.random_select_character_images,
                 show_details=self.config.show_image_selection_details,
             ),
         )
-        candidates = tuple(
-            Candidate(
-                id="%s:%s" % (session.id, item.id),
-                session_id=session.id,
-                display_index=item.display_index,
-                source_relative_path=item.source_relative_path,
-                source_filename=item.source_filename,
-                display_title=item.display_title,
-                sequence_number=item.sequence_number,
-                source_size=item.source_size,
-                character=item.character,
-            )
-            for item in selected
-        )
-        await self.store.save_session(session)
-        await self.store.save_candidates(candidates)
+        candidates = tuple(replace(item, id=f"{session.id}:{item.id}", session_id=session.id) for item in selected)
+        await self.store.create_session(session, candidates, bindings)
         for warning in snapshot.warnings:
             logger.warning("项目 %s：%s", snapshot.project_name, warning)
         logger.info(
@@ -159,10 +160,11 @@ class VoteApplication:
         )
         return session
 
-    async def start_session(self, group_id: str, umo: str, project_name: str) -> Session:
+    async def start_session(self, group_id: str, umo: str, project_name: str, preheat=None,
+                              gender_filter="all", interval_seconds=None) -> Session:
         if self.sender is None:
             raise RuntimeError("a platform sender is required to start a session")
-        session = await self.prepare_session(group_id, umo, project_name)
+        session = await self.prepare_session(group_id, umo, project_name, preheat, gender_filter, interval_seconds)
         try:
             await self._start_existing_session(session)
         except SessionAlreadyActiveError:
@@ -215,8 +217,10 @@ class VoteApplication:
                     break
                 candidate = candidates[index]
                 candidate_character = character_of(candidate)
-                previous_character = character_of(candidates[index - 1]) if index > 0 else None
-                if candidate_character != previous_character:
+                if not self.config.external_connector_include_character_bio or not session.preheat_frozen:
+                    candidate.character_bio = None
+                previous_character = character_key(candidates[index - 1]) if index > 0 else None
+                if character_key(candidate) != previous_character:
                     # 上个人物的窗口已结束；下一人物首张成功前不接收普通数字票。
                     if session.time_routing:
                         await self.store.close_vote_windows(session.id, utc_now())
@@ -302,7 +306,7 @@ class VoteApplication:
                 next_is_same_character = (
                     not merge_character_images
                     and not is_last
-                    and character_of(candidates[session.current_index]) == candidate_character
+                    and character_key(candidates[session.current_index]) == character_key(candidate)
                 )
                 if session.interval_seconds > 0 and not next_is_same_character and not is_last:
                     self._log_send_pace(session, candidate, group, elapsed)
@@ -498,54 +502,55 @@ class VoteApplication:
                 except Exception as exc:
                     logger.error("session %s 自动恢复失败：%s", session.short_id, exc)
 
-    async def resume_recovered_session(self, group_id: str) -> Session:
+    async def resume_recovered_session(self, group_id: str, umo: str = "") -> Session:
         if self.sender is None:
             raise RuntimeError("a platform sender is required to resume a session")
         session = await self.store.latest_session_for_group(group_id)
         if session is None or session.status != SessionStatus.PAUSED:
             raise RuntimeError("no recoverable paused session for this group")
+        require_origin(session, umo)
         await self._start_existing_session(session)
         return session
 
-    async def pause(self, group_id: str) -> Session:
-        await self.sessions.pause(group_id)
-        managed = await self.sessions.active_for_group(group_id)
+    async def pause(self, group_id: str, umo: str = "") -> Session:
+        managed = await self.sessions.pause(group_id, umo)
         await self.store.save_session(managed.session)
         logger.info("session %s 已暂停", managed.session.short_id)
         return managed.session
 
-    async def resume(self, group_id: str) -> Session:
+    async def resume(self, group_id: str, umo: str = "") -> Session:
         managed = await self.sessions.active_for_group(group_id)
         if managed is None:
-            return await self.resume_recovered_session(group_id)
-        await self.sessions.resume(group_id)
+            return await self.resume_recovered_session(group_id, umo)
+        managed = await self.sessions.resume(group_id, umo)
         await self.store.save_session(managed.session)
         logger.info("session %s 已继续", managed.session.short_id)
         return managed.session
 
-    async def finish(self, group_id: str) -> Session:
+    async def finish(self, group_id: str, umo: str = "") -> Session:
         managed = await self.sessions.active_for_group(group_id)
         if managed is None:
             session = await self.store.latest_session_for_group(group_id)
             if session is None or session.status != SessionStatus.PAUSED:
                 raise SessionNotFoundError(group_id)
+            require_origin(session, umo)
             await self._start_existing_session(session, finish_immediately=True)
             return session
-        await self.sessions.finish(group_id)
-        managed = await self.sessions.active_for_group(group_id)
+        managed = await self.sessions.finish(group_id, umo)
         await self.store.save_session(managed.session)
         logger.info("session %s 收到 finish 请求", managed.session.short_id)
         return managed.session
 
-    async def stop(self, group_id: str) -> Session:
+    async def stop(self, group_id: str, umo: str = "") -> Session:
         managed = await self.sessions.active_for_group(group_id)
         if managed is None:
             session = await self.store.latest_session_for_group(group_id)
             if session is None or session.status != SessionStatus.PAUSED:
                 raise SessionNotFoundError(group_id)
+            require_origin(session, umo)
             await self._cancel_session(session)
             return session
-        session = await self.sessions.stop(group_id)
+        session = await self.sessions.stop(group_id, umo)
         await self._cancel_session(session)
         logger.info("session %s 已停止并保留已收投票（进度 %d/%d）", session.short_id, session.current_index, session.candidate_count)
         return session
@@ -758,10 +763,10 @@ class VoteApplication:
     @staticmethod
     def _character_image_group(candidates: Sequence[Candidate], start: int) -> list:
         """合并发送时，把从 start 开始连续同人物的图片合成一组。"""
-        character = character_of(candidates[start])
+        character = character_key(candidates[start])
         group = [candidates[start]]
         index = start + 1
-        while index < len(candidates) and character_of(candidates[index]) == character:
+        while index < len(candidates) and character_key(candidates[index]) == character:
             group.append(candidates[index])
             index += 1
         return group
@@ -884,7 +889,10 @@ class VoteApplication:
         reply: Optional[ReplyPayload] = None,
         message_id: Optional[str] = None,
         stamp: Optional[MessageStamp] = None,
+        umo: str = "",
     ) -> Optional[VoteDecision]:
+        if not same_origin(session, umo):
+            return None
         with self.vote_activity.receiving(session.group_id):
             stamp = stamp or MessageStamp(utc_now())
             if await self.vote_activity.wait_for_send(session.group_id):
@@ -923,14 +931,7 @@ class VoteApplication:
         )
         if decision is None:
             if skip_reason:
-                logger.info(
-                    "忽略 %s(%s) 的「%s」：%s（session=%s）",
-                    voter_name,
-                    voter_id,
-                    (text or "").strip(),
-                    skip_reason,
-                    session.short_id,
-                )
+                logger.info("忽略投票：%s（session=%s）", skip_reason, session.short_id)
             return None
         if session.time_routing and decision.source_type == VoteSource.QUOTED_REPLY:
             quoted = next(item for item in candidates if item.id == decision.candidate_id)
@@ -960,18 +961,6 @@ class VoteApplication:
         if not result.accepted:
             logger.info("忽略重复或未胜出的评分（session=%s，人物=%s）", session.short_id, decision.character)
             return None
-        previous = result.previous_score
-        candidate = next((item for item in candidates if item.id == decision.candidate_id), None)
-        logger.info(
-            "记录投票 session=%s 人物=%s（来源图片第%s张 %s）：%s(%s) %s分 来源=%s%s",
-            session.short_id,
-            decision.character,
-            candidate.display_index if candidate is not None else "?",
-            candidate.display_title if candidate is not None else decision.candidate_id,
-            voter_name,
-            voter_id,
-            decision.score,
-            decision.source_type.value,
-            "" if previous is None else "，覆盖旧票 %d 分" % previous,
-        )
+        logger.info("记录投票 session=%s 来源=%s 覆盖=%s",
+                    session.short_id, decision.source_type.value, result.previous_score is not None)
         return decision

@@ -18,6 +18,15 @@ class SessionNotFoundError(KeyError):
     pass
 
 
+def same_origin(session: Session, umo: str) -> bool:
+    return not session.umo or session.umo == umo
+
+
+def require_origin(session: Session, umo: str) -> None:
+    if not same_origin(session, umo):
+        raise SessionNotFoundError(session.group_id)
+
+
 class SessionControl:
     def __init__(self):
         self._resume_event = asyncio.Event()
@@ -130,29 +139,33 @@ class SessionManager:
                 if current is not None and current.session.id == session.id:
                     self._sessions.pop(session.group_id, None)
 
-    async def _get(self, group_id: str) -> ManagedSession:
+    async def _get(self, group_id: str, umo: str = "") -> ManagedSession:
         async with self._lock:
             managed = self._sessions.get(group_id)
         if managed is None:
             raise SessionNotFoundError(group_id)
+        require_origin(managed.session, umo)
         return managed
 
-    async def pause(self, group_id: str) -> None:
-        managed = await self._get(group_id)
+    async def pause(self, group_id: str, umo: str = "") -> ManagedSession:
+        managed = await self._get(group_id, umo)
         managed.control.pause()
         managed.session.status = SessionStatus.PAUSED
+        return managed
 
-    async def resume(self, group_id: str) -> None:
-        managed = await self._get(group_id)
+    async def resume(self, group_id: str, umo: str = "") -> ManagedSession:
+        managed = await self._get(group_id, umo)
         managed.control.resume()
         managed.session.status = SessionStatus.RUNNING
+        return managed
 
-    async def finish(self, group_id: str) -> None:
-        managed = await self._get(group_id)
+    async def finish(self, group_id: str, umo: str = "") -> ManagedSession:
+        managed = await self._get(group_id, umo)
         managed.control.request_finish()
+        return managed
 
-    async def stop(self, group_id: str) -> Session:
-        managed = await self._get(group_id)
+    async def stop(self, group_id: str, umo: str = "") -> Session:
+        managed = await self._get(group_id, umo)
         managed.control.request_stop()
         managed.task.cancel()
         await asyncio.gather(managed.task, return_exceptions=True)

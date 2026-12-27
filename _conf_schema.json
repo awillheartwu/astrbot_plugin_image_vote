@@ -36,7 +36,7 @@
   "voting": {
     "description": "投票设置",
     "type": "object",
-    "hint": "评分范围默认 1-4，可改成 1-5 或 1-10；只有内容严格等于范围内数字的消息才计票，10 分制下两位数有效。",
+    "hint": "评分范围默认 1-10，可改成 1-4 或 1-5；只有内容严格等于范围内数字的消息才计票，10 分制下两位数有效。",
     "items": {
       "default_interval_seconds": {
         "description": "人物投票间隔（秒）",
@@ -95,7 +95,7 @@
       "score_max": {
         "description": "最高分",
         "type": "int",
-        "default": 4,
+        "default": 10,
         "hint": "10 分制填 10，群消息提示与报告标签会自动跟着变成 1-10；上限 100。"
       },
       "same_user_vote_policy": {
@@ -343,6 +343,66 @@
         "type": "int",
         "default": 64,
         "hint": "每次写入及定期维护时清理最久未用文件；需大于 0。"
+      }
+    }
+  },
+  "external_connector": {
+    "description": "外部连接器",
+    "type": "object",
+    "items": {
+      "external_connector_enabled": {
+        "description": "启用外部连接器",
+        "type": "bool",
+        "default": false
+      },
+      "external_connector_base_url": {
+        "description": "服务基础地址",
+        "type": "string",
+        "default": ""
+      },
+      "external_connector_token": {
+        "description": "访问令牌（工作区留空保留原值，更换地址需重填）",
+        "type": "string",
+        "default": ""
+      },
+      "external_connector_timeout_seconds": {
+        "description": "请求超时（秒）",
+        "type": "int",
+        "default": 15
+      },
+      "external_connector_include_character_bio": {
+        "description": "发图时附带角色简介",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "machine_api": {
+    "description": "机器开场接口",
+    "type": "object",
+    "items": {
+      "machine_api_enabled": {
+        "description": "启用机器接口",
+        "type": "bool",
+        "default": false
+      },
+      "machine_api_secret": {
+        "description": "签名密钥（至少 16 字符，工作区留空保留）",
+        "type": "string",
+        "default": ""
+      },
+      "machine_api_allowed_umos": {
+        "description": "允许的完整群 UMO（空列表禁止访问所有群）",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "machine_api_max_skew_seconds": {
+        "description": "签名时间允许偏差（10 至 600 秒）",
+        "type": "int",
+        "default": 120
       }
     }
   }

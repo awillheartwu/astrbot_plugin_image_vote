@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Protocol
 
-from .character_service import character_of
+from .character_service import character_key, character_of
 from .logging_utils import get_logger
 from .models import Candidate, Session, SessionStatistics, Vote, status_label
 from .maintenance import owned_temporary_directory
@@ -79,7 +79,7 @@ class DirectoryReportGenerator:
             votes = tuple(votes)
         covers = {}
         for candidate in candidate_list:
-            name = character_of(candidate)
+            name = character_key(candidate)
             previous = covers.get(name)
             if previous is None or (previous.send_status.value != "sent" and candidate.send_status.value == "sent"):
                 covers[name] = candidate
@@ -90,7 +90,7 @@ class DirectoryReportGenerator:
             stem = "%04d" % candidate.display_index
             main_path = images_dir / (stem + "." + self.image_extension)
             thumb_path = images_dir / (stem + "_thumb." + self.image_extension)
-            keep_main = self.image_policy == "all" or covers[character_of(candidate)].id == candidate.id
+            keep_main = self.image_policy == "all" or covers[character_key(candidate)].id == candidate.id
             try:
                 # A cancelled task must wait for its worker before removing staging files.
                 thumbnail_only = getattr(image_processor, 'process_thumbnail', None)
@@ -156,7 +156,7 @@ class DirectoryReportGenerator:
                     "character": item.character,
                     "candidate_ids": [
                         candidate.id for candidate in candidate_list
-                        if character_of(candidate) == item.character
+                        if character_key(candidate) == (item.session_character_id or item.character)
                     ],
                     "candidate_count": item.candidate_count,
                     "vote_count": item.vote_count,

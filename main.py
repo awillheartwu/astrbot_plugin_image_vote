@@ -329,7 +329,8 @@ class ImageVotePlugin(Star):
             self.workspace_api.ready = True
 
     async def run_self_maintenance(self) -> None:
-        """启动/重载时清理插件自有产物：过期报告、过期头像缓存、残留 staging 目录。"""
+        """启动及每小时清理过期同步快照、报告、缓存和残留临时目录。"""
+        await self.store.clear_expired_sync()
         reports = self.application.cleanup_expired_reports()
         data_dir = Path(self.store.database_path).parent
         avatars = await asyncio.to_thread(_maintenance_module.prune_avatar_cache,
@@ -414,7 +415,7 @@ class ImageVotePlugin(Star):
                 yield self._plain_result(event, "只有 AstrBot 管理员可以执行此操作。")
                 return
             try:
-                session = await getattr(self.application, command)(group_id)
+                session = await getattr(self.application, command)(group_id, umo=get_unified_message_origin(event))
                 yield self._plain_result(event, await self._control_reply(command, session))
             except SessionNotFoundError:
                 yield self._plain_result(event, "当前群没有进行中的投票。")
@@ -425,7 +426,7 @@ class ImageVotePlugin(Star):
                     yield self._plain_result(event, "操作失败：%s" % exc)
             return
         if command == "status":
-            yield self._plain_result(event, await self._status_text(group_id))
+            yield self._plain_result(event, await self._status_text(group_id, get_unified_message_origin(event)))
             return
         if command in {"send", "export", "cleanup", "purge"}:
             if not is_admin_event(event):
@@ -552,6 +553,9 @@ class ImageVotePlugin(Star):
             session = persisted
         else:
             session = managed.session
+        umo = get_unified_message_origin(event)
+        if not _session_manager_module.same_origin(session, umo):
+            return None
         if session.time_routing and stamp is None:
             logger.warning("忽略投票：事件缺少可靠的原始接收时间（session=%s）", session.short_id)
             return None
@@ -569,6 +573,7 @@ class ImageVotePlugin(Star):
             reply=self.adapter.resolve_reply(event),
             message_id=get_message_id(event),
             stamp=stamp,
+            umo=umo,
         )
         return decision
 
@@ -893,10 +898,10 @@ class ImageVotePlugin(Star):
             )
         )
 
-    async def _status_text(self, group_id):
+    async def _status_text(self, group_id, umo=""):
         managed = await self.session_manager.active_for_group(group_id)
         session = managed.session if managed is not None else await self.store.latest_session_for_group(group_id)
-        if session is None:
+        if session is None or not _session_manager_module.same_origin(session, umo):
             return "当前群没有投票记录。"
         candidates = await self.store.list_candidates(session.id)
         votes = await self.store.list_votes(session.id)

@@ -66,6 +66,9 @@ class Candidate:
     message_id: Optional[str] = None
     message_time: Optional[str] = None
     message_sequence: Optional[str] = None
+    source_character_id: Optional[str] = None
+    session_character_id: Optional[str] = None
+    character_bio: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,7 @@ class Session:
     interval_seconds: int = 20
     final_grace_seconds: int = 20
     score_min: int = 1
-    score_max: int = 4
+    score_max: int = 10
     active_candidate_id: Optional[str] = None
     active_character: Optional[str] = None
     current_index: int = 0
@@ -144,6 +147,9 @@ class Session:
     image_selection: Optional[ImageSelectionSnapshot] = None
     time_routing: bool = False
     vote_policy: Optional[str] = None
+    work_id: Optional[str] = None
+    external_work_id: Optional[str] = None
+    preheat_frozen: bool = False
 
 
 @dataclass
@@ -162,6 +168,7 @@ class Vote:
     message_time: Optional[str] = None
     message_sequence: Optional[str] = None
     received_at: Optional[str] = None
+    session_character_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +186,8 @@ class ProjectSnapshot:
     warnings: Tuple[str, ...] = ()
     sort_mode: str = "natural"
     total_size: int = 0
+    source_project_id: Optional[str] = None
+    external_work_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +217,7 @@ class CharacterStatistics:
     average_score: Optional[float]
     score_distribution: Dict[int, int] = field(default_factory=dict)
     rank: Optional[int] = None
+    session_character_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

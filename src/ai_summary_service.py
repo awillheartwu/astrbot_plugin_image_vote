@@ -115,7 +115,7 @@ def build_summary_statistics(
     top_n: int = 5,
     bottom_n: int = 3,
     score_min: int = 1,
-    score_max: int = 4,
+    score_max: int = 10,
 ) -> Dict[str, Any]:
     ranked = [item for item in statistics.characters if item.vote_count > 0]
     top = sorted(ranked, key=lambda item: (item.rank or 0, item.character))[:top_n]

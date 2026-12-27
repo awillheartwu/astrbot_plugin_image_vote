@@ -15,7 +15,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .ai_summary_service import build_statistics_prompt, build_summary_statistics
-from .character_service import character_of, image_selection_label
+from .character_service import image_selection_label
+from .project_scanner import source_key
+from .preheat_service import PreheatService
 from .config import VoteConfig
 from .logging_utils import get_logger
 from .maintenance import prune_thumbnail_cache
@@ -40,6 +42,7 @@ class ConfigConflict(ValueError):
 class WorkspaceService:
     def __init__(self, plugin):
         self.plugin = plugin
+        self.preheat = PreheatService(plugin)
         self.lock = asyncio.Lock()
         self.group_cache = []
         self._groups_at = 0
@@ -140,6 +143,8 @@ class WorkspaceService:
         self.plugin._ensure_config()
         values = asdict(self.plugin.settings)
         revision = hashlib.sha256(json.dumps(values, sort_keys=True, default=list).encode()).hexdigest()
+        values['machine_api_secret'] = ''
+        values['external_connector_token'] = ''
         return {'values': values, 'revision': revision, 'schema': self.schema}
 
     async def save_config(self, body):
@@ -163,6 +168,11 @@ class WorkspaceService:
                     raise ValueError('%s 应为文本' % key)
                 if isinstance(old, (list, tuple)) and (not isinstance(value, (list, tuple)) or any(not isinstance(x, str) for x in value)):
                     raise ValueError('%s 应为文本列表' % key)
+            if (candidate['external_connector_token'] == ''
+                    and candidate['external_connector_base_url'] == self.plugin.settings.external_connector_base_url):
+                candidate['external_connector_token'] = self.plugin.settings.external_connector_token
+            if not candidate['machine_api_secret']:
+                candidate['machine_api_secret'] = self.plugin.settings.machine_api_secret
             VoteConfig.from_mapping(candidate)
             config_object = getattr(self.plugin, '_page_config_object', None)
             if config_object is None or not callable(getattr(config_object, 'save_config', None)):
@@ -242,7 +252,7 @@ class WorkspaceService:
         settings = self.plugin.project_service.resolve_options(name)
         snapshot = await self.inspect_cached(name, settings.get('recursive', self.plugin.settings.recursive_scan))
         interval = settings.get('interval_seconds', self.plugin.settings.default_interval_seconds)
-        character_count = len({character_of(candidate) for candidate in snapshot.candidates})
+        character_count = len({source_key(candidate) for candidate in snapshot.candidates})
         root = Path(self.plugin.settings.output_root).expanduser()
         parent = root
         while not parent.exists() and parent != parent.parent:
@@ -369,7 +379,10 @@ class WorkspaceService:
             previous = await self.plugin.store.latest_session_for_group(group['id'])
             if previous and previous.status in {SessionStatus.PREPARING, SessionStatus.RUNNING, SessionStatus.PAUSED, SessionStatus.FINALIZING}:
                 raise ValueError('这个群已有未结束的投票，请先继续、结束或取消')
-            session = await self.app.start_session(group['id'], group['umo'], str(body.get('project', '')))
+            options = {}
+            if 'preheat_id' in body:
+                options['preheat'] = self.preheat.confirmed(body['preheat_id'])
+            session = await self.app.start_session(group['id'], group['umo'], str(body.get('project', '')), **options)
             if session.image_selection and session.image_selection.show_details and self.app.notifier:
                 try:
                     await self.app.notifier(session.umo, build_start_summary(session))
@@ -394,7 +407,7 @@ class WorkspaceService:
                 raise PermissionError('当前群不在白名单内')
             if session.status not in {SessionStatus.RUNNING, SessionStatus.PAUSED}:
                 raise ValueError('当前状态不能执行此操作')
-            await getattr(self.app, action)(session.group_id)
+            await getattr(self.app, action)(session.group_id, umo=session.umo)
             return {'session_id': session.id}
 
     async def export(self, session_id, regenerate_ai=False):

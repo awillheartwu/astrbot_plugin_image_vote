@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Mapping, Tuple
 from .ai_summary_service import validate_prompt_template, DEFAULT_PROMPT_TEMPLATE
 
@@ -19,7 +19,7 @@ DEFAULT_CONFIG = {
     "show_image_selection_details": False,
     "send_timeout_seconds": 90,
     "score_min": 1,
-    "score_max": 4,
+    "score_max": 10,
     "same_user_vote_policy": "last_wins",
     "allow_quoted_vote_after_window": True,
     "ack_vote": False,
@@ -54,6 +54,15 @@ DEFAULT_CONFIG = {
     "notify_on_finish": True,
     "auto_report_on_finish": True,
     "send_report_html": False,
+    "machine_api_enabled": False,
+    "machine_api_secret": "",
+    "machine_api_allowed_umos": [],
+    "machine_api_max_skew_seconds": 120,
+    "external_connector_enabled": False,
+    "external_connector_base_url": '',
+    "external_connector_token": '',
+    "external_connector_timeout_seconds": 15,
+    "external_connector_include_character_bio": True,
 }
 
 
@@ -83,7 +92,7 @@ class VoteConfig:
     show_image_selection_details: bool = False
     send_timeout_seconds: int = 90
     score_min: int = 1
-    score_max: int = 4
+    score_max: int = 10
     same_user_vote_policy: str = "last_wins"
     allow_quoted_vote_after_window: bool = True
     ack_vote: bool = False
@@ -118,6 +127,15 @@ class VoteConfig:
     notify_on_finish: bool = True
     auto_report_on_finish: bool = True
     send_report_html: bool = False
+    machine_api_enabled: bool = False
+    machine_api_secret: str = field(default="", repr=False)
+    machine_api_allowed_umos: Tuple[str, ...] = ()
+    machine_api_max_skew_seconds: int = 120
+    external_connector_enabled: bool = False
+    external_connector_base_url: str = ''
+    external_connector_token: str = field(default="", repr=False)
+    external_connector_timeout_seconds: int = 15
+    external_connector_include_character_bio: bool = True
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> "VoteConfig":
@@ -125,6 +143,10 @@ class VoteConfig:
         values.update(_flatten_mapping(mapping))
         field_names = {item.name for item in fields(cls)}
         values = {key: value for key, value in values.items() if key in field_names}
+        umos = values["machine_api_allowed_umos"]
+        if not isinstance(umos, (tuple, list)) or not all(isinstance(u, str) for u in umos):
+            raise ValueError("机器群白名单必须为文本列表")
+        values["machine_api_allowed_umos"] = tuple(umos)
         values["allowed_group_ids"] = tuple(str(item) for item in values.get("allowed_group_ids", []))
         values["web_browse_roots"] = tuple(str(item) for item in values.get("web_browse_roots", []))
         if isinstance(values.get("ai_prompt_template"), str) and not values["ai_prompt_template"].strip():
@@ -140,6 +162,16 @@ class VoteConfig:
             raise ValueError("random_select_character_images must be a boolean")
         if type(self.show_image_selection_details) is not bool:
             raise ValueError("show_image_selection_details must be a boolean")
+        if type(self.machine_api_enabled) is not bool or not isinstance(self.machine_api_secret, str):
+            raise ValueError("机器接口配置无效")
+        if type(self.machine_api_max_skew_seconds) is not int or not 10 <= self.machine_api_max_skew_seconds <= 600:
+            raise ValueError("机器时钟偏差须为 10 至 600 秒")
+        if not isinstance(self.external_connector_base_url, str) or not isinstance(self.external_connector_token, str):
+            raise ValueError("连接器地址与令牌必须为文本")
+        if type(self.external_connector_timeout_seconds) is not int or self.external_connector_timeout_seconds <= 0:
+            raise ValueError("连接器超时必须为正整数")
+        if type(self.external_connector_enabled) is not bool or type(self.external_connector_include_character_bio) is not bool:
+            raise ValueError("连接器开关必须为布尔值")
         validate_prompt_template(self.ai_prompt_template)
         if self.score_min < 0 or self.score_max > 100 or self.score_min > self.score_max:
             raise ValueError("score_min/score_max must satisfy 0 <= min <= max <= 100")

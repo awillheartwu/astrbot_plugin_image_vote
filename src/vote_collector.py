@@ -14,7 +14,7 @@ class VoteParser:
     # AstrBot 会把「@其他用户」拼进 message_str，形如 " @昵称(qq) "，投票时应忽略
     _AT_FRAGMENT = re.compile(r"@[^\s@]*\(\d+\)")
 
-    def __init__(self, score_min: int = 1, score_max: int = 4):
+    def __init__(self, score_min: int = 1, score_max: int = 10):
         self.score_min = score_min
         self.score_max = score_max
         self.score_digits = max(1, len(str(max(score_max, 0))))

@@ -32,8 +32,9 @@ def build_vote_message(session: Session, candidate: Candidate, context: Optional
     character = candidate.character or candidate.display_title
     position = _position_line(context)
     selection = session.image_selection
-    if selection and selection.show_details and character in selection.character_counts:
-        original = selection.character_counts[character]
+    key = candidate.session_character_id or character
+    if selection and selection.show_details and key in selection.character_counts:
+        original = selection.character_counts[key]
         detail = "原有 %d 张，%s" % (
             original, "本轮全部展示" if original == context.image_count else "本轮展示 %d 张" % context.image_count,
         )
@@ -41,9 +42,13 @@ def build_vote_message(session: Session, candidate: Candidate, context: Optional
         span = "本条展示全部 %d 张" % context.image_count if context.image_span >= context.image_count and context.image_span > 1 else _image_span(context)
         marker = _progress_marker(context) or "本人物已发完"
         position = "%s · %s\n%s · %s" % (head, detail, span, marker)
+    bio = " ".join((candidate.character_bio or "").split()) if session.preheat_frozen else ""
+    if len(bio) > 80:
+        bio = bio[:79] + "…"
     return "\n".join(
         [
             "%s · %s" % (session.project_name, character),
+            *(["简介：" + bio] if bio else []),
             position,
             "回复 %d-%d 给「%s」打分 · 引用本场任意图片可改分"
             % (session.score_min, session.score_max, character),

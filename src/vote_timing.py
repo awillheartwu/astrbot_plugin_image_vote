@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Mapping, Optional, Sequence
 
-from .character_service import character_of
+from .character_service import character_key
 from .models import Candidate, MessageStamp, SendStatus, Vote, VoteWindow
 
 
@@ -71,7 +71,7 @@ def resolve_window(
         candidate = candidates.get(window.candidate_id)
         if candidate is not None and after_image(stamp, candidate, window.opened_at):
             visible = [item for item in candidates.values() if (
-                character_of(item) == character_of(candidate)
+                character_key(item) == character_key(candidate)
                 and item.send_status == SendStatus.SENT and item.sent_at
                 and after_image(stamp, item, item.sent_at)
             )]

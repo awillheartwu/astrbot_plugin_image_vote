@@ -74,7 +74,8 @@ def enrich_report(payload: dict, votes: Optional[Iterable[Vote]] = None,
         return payload
     grouped = defaultdict(list)
     for vote in votes:
-        character = vote.character or (by_id.get(vote.candidate_id) or {}).get('character')
+        label = (by_id.get(vote.candidate_id) or {}).get('character')
+        character = label if vote.session_character_id else vote.character or label
         if (vote.session_id == session['id'] and character in by_character
                 and session['score_min'] <= vote.score <= session['score_max']):
             grouped[vote.voter_id].append((vote, character))

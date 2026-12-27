@@ -37,6 +37,8 @@ class AstrBotAdapter:
         parts = umo.split(":", 2)
         getter = getattr(self.context, "get_platform_inst", None)
         platform = getter(parts[0]) if len(parts) == 3 and callable(getter) else None
+        if platform is not None and getattr(platform.meta(), "id", parts[0]) != parts[0]:
+            raise RuntimeError("目标平台与消息来源不一致")
         if (platform is not None and platform.meta().name == "aiocqhttp" and parts[1] == "GroupMessage"
                 and callable(getattr(getattr(platform, "bot", None), "call_action", None))):
             group_id = parts[2].split("_")[-1]

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from typing import Dict, Iterable, List
 
 from .models import Candidate, CandidateStatistics, CharacterStatistics, SessionStatistics, Vote
-from .character_service import character_of
+from .character_service import character_key, character_of
 
 
 def _distribution(votes: Iterable[Vote], score_min: int, score_max: int) -> Dict[int, int]:
@@ -21,17 +22,19 @@ def _average(votes: List[Vote]):
 
 
 def calculate_statistics(
-    candidates: Iterable[Candidate], votes: Iterable[Vote], score_min: int = 1, score_max: int = 4
+    candidates: Iterable[Candidate], votes: Iterable[Vote], score_min: int = 1, score_max: int = 10
 ) -> SessionStatistics:
     candidates_list = list(candidates)
     votes_list = list(votes)
     candidate_by_id = {candidate.id: candidate for candidate in candidates_list}
 
+    labels = {}
     preliminary = []
     images_per_character: Dict[str, int] = defaultdict(int)
     votes_per_character: Dict[str, List[Vote]] = defaultdict(list)
     for candidate in candidates_list:
-        character = character_of(candidate)
+        character = character_key(candidate)
+        labels.setdefault(character, candidate)
         images_per_character[character] += 1
         preliminary.append(
             CandidateStatistics(
@@ -45,7 +48,9 @@ def calculate_statistics(
         )
     for vote in votes_list:
         candidate = candidate_by_id.get(vote.candidate_id)
-        character = vote.character or (character_of(candidate) if candidate is not None else "")
+        character = vote.session_character_id or vote.character or (character_of(candidate) if candidate else "")
+        if not vote.session_character_id and candidate and candidate.session_character_id:
+            character = candidate.session_character_id
         if character in images_per_character:
             votes_per_character[character].append(vote)
 
@@ -65,7 +70,8 @@ def calculate_statistics(
 
     character_items = [
         CharacterStatistics(
-            character=name,
+            character=character_of(labels[name]),
+            session_character_id=labels[name].session_character_id,
             candidate_count=images_per_character[name],
             vote_count=len(items),
             average_score=_average(items),
@@ -78,26 +84,8 @@ def calculate_statistics(
         (item for item in character_items if item.vote_count > 0),
         key=lambda item: (-float(item.average_score), -item.vote_count, item.character),
     )
-    rank_by_character = {item.character: index for index, item in enumerate(ranked_characters, start=1)}
-    first_appearance = {name: index for index, name in enumerate(images_per_character)}
-    characters = tuple(
-        CharacterStatistics(
-            character=item.character,
-            candidate_count=item.candidate_count,
-            vote_count=item.vote_count,
-            average_score=item.average_score,
-            score_distribution=item.score_distribution,
-            rank=rank_by_character.get(item.character),
-        )
-        for item in sorted(
-            character_items,
-            key=lambda entry: (
-                rank_by_character.get(entry.character) is None,
-                rank_by_character.get(entry.character) or 0,
-                first_appearance[entry.character],
-            ),
-        )
-    )
+    characters = tuple(replace(item, rank=index) for index, item in enumerate(ranked_characters, 1))
+    characters += tuple(item for item in character_items if not item.vote_count)
 
     overall_average = None
     if votes_list:

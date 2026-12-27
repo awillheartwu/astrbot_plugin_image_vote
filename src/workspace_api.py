@@ -6,6 +6,8 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
+from .machine_api import MachineAPI
+from .sync_service import SyncService
 from .path_guard import PathGuard
 from .maintenance import owned_temporary_directory
 from .report_generator import PLUGIN_NAME, REPORT_MARKER
@@ -24,6 +26,8 @@ class WorkspaceAPI:
             except ImportError:
                 web = None
         self.web = web
+        self.machine = MachineAPI(self)
+        self.sync = SyncService(plugin)
 
     def authorize(self):
         username = self.web.request.username
@@ -42,7 +46,8 @@ class WorkspaceAPI:
                                  ('projects/unregister','POST'),('projects/preview','GET'),('browse','GET'),
                                  ('groups','GET'),('providers','GET'),('sessions','GET'),('sessions/start','POST'),
                                  ('sessions/control','POST'),('reports/export','POST'),('reports/cleanup','POST'),
-                                 ('sessions/purge','POST'),
+                                 ('sessions/sync/preview','POST'),('sessions/sync/commit','POST'),
+                                 ('sessions/sync/history','GET'),('sessions/purge','POST'),('preheat/preview','POST'),('preheat/confirm','POST'),
                                  ('reports/download','GET'),('thumbnail','GET'),('prompt/preview','POST')]:
             async def handler(_endpoint=endpoint, _method=method):
                 try:
@@ -64,6 +69,7 @@ class WorkspaceAPI:
             path = '/' + PLUGIN_NAME + '/' + endpoint
             self.plugin.context.register_web_api(path, handler, [method], 'Image Vote workspace')
             self.handlers.append(handler)
+        self.machine.register()
         return True
 
     async def dispatch(self, endpoint, method, body):
@@ -93,6 +99,18 @@ class WorkspaceAPI:
         if endpoint == 'sessions':
             return await service.sessions(int(query.get('limit',50)), int(query.get('offset',0)), query.get('group_id'),
                                           active=query.get('active') == 'true')
+        if endpoint == 'preheat/preview':
+            return await service.preheat.preview(body)
+        if endpoint == 'preheat/confirm':
+            async with service.lock:
+                return await service.preheat.confirm(body)
+        if endpoint == 'sessions/sync/preview':
+            return await self.sync.preview(body.get('session_id'))
+        if endpoint == 'sessions/sync/commit':
+            async with service.lock:
+                return await self.sync.commit(body.get('session_id'), body.get('sync_run_id'))
+        if endpoint == 'sessions/sync/history':
+            return await self.sync.history(query.get('session_id'))
         if endpoint == 'sessions/start':
             return await service.start(body)
         if endpoint == 'sessions/control':

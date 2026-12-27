@@ -5,18 +5,15 @@ import json
 from dataclasses import asdict
 import re
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
-from .logging_utils import get_logger
 from .models import (
     Candidate, ImageSelectionSnapshot, SendStatus, Session, SessionStatus, Vote, VoteSource,
     VoteWindow, VoteWriteResult,
 )
 from .vote_timing import vote_wins
-
-
-logger = get_logger()
 
 
 """配置允许的最高分（config.validate 里是 100）；votes 表的 CHECK 用它，老库按这个上限重建。"""
@@ -38,7 +35,7 @@ CREATE TABLE IF NOT EXISTS votes (
     message_time TEXT,
     message_sequence TEXT,
     received_at TEXT,
-    UNIQUE(session_id, character_name, voter_id)
+    session_character_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_votes_session_candidate ON votes(session_id, candidate_id);
 """ % SCORE_UPPER_BOUND
@@ -56,7 +53,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     interval_seconds INTEGER NOT NULL,
     final_grace_seconds INTEGER NOT NULL,
     score_min INTEGER NOT NULL DEFAULT 1,
-    score_max INTEGER NOT NULL DEFAULT 4,
+    score_max INTEGER NOT NULL DEFAULT 10,
     active_candidate_id TEXT,
     active_character TEXT,
     current_index INTEGER NOT NULL DEFAULT 0,
@@ -95,6 +92,47 @@ CREATE TABLE IF NOT EXISTS vote_windows (
     PRIMARY KEY(session_id, candidate_id)
 );
 
+
+CREATE TABLE IF NOT EXISTS works (
+    id TEXT PRIMARY KEY, external_work_id TEXT UNIQUE, slug TEXT, title TEXT NOT NULL,
+    title_original TEXT, aliases_json TEXT NOT NULL DEFAULT '[]', source_project_id TEXT,
+    project_name TEXT, project_path TEXT, editorial_status TEXT,
+    community_ratings_enabled INTEGER NOT NULL DEFAULT 0, external_updated_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS characters (
+    id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    external_character_id TEXT, source_character_id TEXT, name TEXT NOT NULL,
+    name_original TEXT, aliases_json TEXT NOT NULL DEFAULT '[]', role_type TEXT,
+    gender TEXT NOT NULL DEFAULT 'unknown', short_note TEXT, description TEXT,
+    sort_order INTEGER DEFAULT 0, external_updated_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(work_id, external_character_id)
+);
+CREATE TABLE IF NOT EXISTS session_characters (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    character_id TEXT REFERENCES characters(id) ON DELETE SET NULL,
+    external_character_id TEXT, source_character_id TEXT, display_name TEXT NOT NULL,
+    gender TEXT NOT NULL DEFAULT 'unknown', short_note TEXT, description TEXT,
+    match_status TEXT NOT NULL CHECK(match_status IN ('exact','fuzzy','manual','unmatched','local')),
+    display_order INTEGER NOT NULL, is_frozen INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(session_id, display_order)
+);
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('dry_run','commit')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','previewed','succeeded','partial','failed')),
+    idempotency_key TEXT, confirmation_token TEXT, confirmation_expires_at TEXT,
+    payload_digest TEXT, summary_json TEXT, error_message TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sync_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, sync_run_id TEXT NOT NULL REFERENCES sync_runs(id) ON DELETE CASCADE,
+    session_character_id TEXT REFERENCES session_characters(id) ON DELETE SET NULL,
+    external_character_id TEXT, voter_id TEXT, raw_score INTEGER, mapped_score REAL,
+    outcome TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """ + VOTES_TABLE_SCHEMA
 
 
@@ -117,15 +155,32 @@ class SQLiteStore:
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.executescript(SCHEMA)
-        self._migrate_sync()
-        self._connection.commit()
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._migrate_sync()
 
     def _migrate_sync(self) -> None:
         """老库补齐新增列；CREATE TABLE IF NOT EXISTS 不会改动已存在的表。"""
         connection = self._require_connection()
         additions = {
+            "sync_items": (
+                ("vote_id", "ALTER TABLE sync_items ADD COLUMN vote_id INTEGER"),
+                ("client_item_id", "ALTER TABLE sync_items ADD COLUMN client_item_id TEXT"),
+            ),
+            "sync_runs": (
+                ("batch_group_id", "ALTER TABLE sync_runs ADD COLUMN batch_group_id TEXT"),
+                ("batch_index", "ALTER TABLE sync_runs ADD COLUMN batch_index INTEGER"),
+                ("batch_total", "ALTER TABLE sync_runs ADD COLUMN batch_total INTEGER"),
+                ("preview_id", "ALTER TABLE sync_runs ADD COLUMN preview_id TEXT"),
+                ("payload_json", "ALTER TABLE sync_runs ADD COLUMN payload_json TEXT"),
+                ("connector_origin", "ALTER TABLE sync_runs ADD COLUMN connector_origin TEXT"),
+            ),
             "sessions": (
+                ("work_id", "ALTER TABLE sessions ADD COLUMN work_id TEXT"),
+                ("external_work_id", "ALTER TABLE sessions ADD COLUMN external_work_id TEXT"),
+                ("preheat_frozen", "ALTER TABLE sessions ADD COLUMN preheat_frozen INTEGER NOT NULL DEFAULT 0"),
                 ("score_min", "ALTER TABLE sessions ADD COLUMN score_min INTEGER NOT NULL DEFAULT 1"),
+                # Rows predating per-session ranges used the original 1–4 scale.
                 ("score_max", "ALTER TABLE sessions ADD COLUMN score_max INTEGER NOT NULL DEFAULT 4"),
                 ("active_candidate_id", "ALTER TABLE sessions ADD COLUMN active_candidate_id TEXT"),
                 ("active_character", "ALTER TABLE sessions ADD COLUMN active_character TEXT"),
@@ -135,12 +190,15 @@ class SQLiteStore:
                 ("vote_policy", "ALTER TABLE sessions ADD COLUMN vote_policy TEXT"),
             ),
             "candidates": (
+                ("session_character_id", "ALTER TABLE candidates ADD COLUMN session_character_id TEXT"),
+                ("source_character_id", "ALTER TABLE candidates ADD COLUMN source_character_id TEXT"),
                 ("character_name", "ALTER TABLE candidates ADD COLUMN character_name TEXT"),
                 ("message_id", "ALTER TABLE candidates ADD COLUMN message_id TEXT"),
                 ("message_time", "ALTER TABLE candidates ADD COLUMN message_time TEXT"),
                 ("message_sequence", "ALTER TABLE candidates ADD COLUMN message_sequence TEXT"),
             ),
             "votes": (
+                ("session_character_id", "ALTER TABLE votes ADD COLUMN session_character_id TEXT"),
                 ("character_name", "ALTER TABLE votes ADD COLUMN character_name TEXT"),
                 ("message_time", "ALTER TABLE votes ADD COLUMN message_time TEXT"),
                 ("message_sequence", "ALTER TABLE votes ADD COLUMN message_sequence TEXT"),
@@ -152,65 +210,44 @@ class SQLiteStore:
             for name, statement in columns:
                 if name not in existing:
                     connection.execute(statement)
-        self._migrate_votes_character_target()
-        self._migrate_votes_score_bound()
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_preview ON sync_runs(preview_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sync_batch ON sync_runs(batch_group_id,mode,batch_index)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sync_items_run ON sync_items(sync_run_id)")
+        connection.execute("UPDATE sync_items SET voter_id=NULL WHERE voter_id IS NOT NULL")
+        self._clear_expired_sync(connection)
+        self._migrate_votes()
 
-    def _migrate_votes_character_target(self) -> None:
-        """Backfill character targets and collapse historical image votes to one latest vote per character."""
-        connection = self._require_connection()
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(votes)")}
-        if "character_name" not in columns:
-            return
-        connection.execute(
+    def _migrate_votes(self) -> None:
+        db = self._require_connection()
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE name='votes'").fetchone()[0]
+        bound = re.search(r"CHECK\s*\(\s*score\s+BETWEEN\s+0\s+AND\s+(\d+)", ddl, re.I)
+        # Old inline UNIQUE constraints cannot be removed with DROP INDEX.
+        rebuild = any(row["origin"] == "u" for row in db.execute("PRAGMA index_list(votes)"))
+        db.execute("DROP INDEX IF EXISTS uq_votes_session_character_voter")
+        db.execute(
             """UPDATE votes SET character_name = COALESCE(
                    (SELECT COALESCE(c.character_name, c.display_title) FROM candidates c WHERE c.id = votes.candidate_id),
                    candidate_id)
-               WHERE character_name IS NULL OR character_name = ''"""
+               WHERE session_character_id IS NULL AND (character_name IS NULL OR character_name = '')"""
         )
-        connection.execute(
-            """DELETE FROM votes
-               WHERE id NOT IN (
-                   SELECT MAX(id) FROM votes GROUP BY session_id, character_name, voter_id
-               )"""
-        )
-        connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_votes_session_character_voter "
-            "ON votes(session_id, character_name, voter_id)"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_votes_session_character ON votes(session_id, character_name)"
-        )
-        connection.commit()
-
-    def _migrate_votes_score_bound(self) -> None:
-        """老库的 votes 表带 score BETWEEN 0 AND 9 的 CHECK，10 分票会被数据库直接拒绝。
-
-        SQLite 改不了 CHECK 约束，只能重建表；历史行与 UNIQUE 索引原样保留。
-        """
-        connection = self._require_connection()
-        row = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'votes'"
-        ).fetchone()
-        ddl = str(row["sql"] or "") if row is not None else ""
-        match = re.search(r"CHECK\s*\(\s*score\s+BETWEEN\s+0\s+AND\s+(\d+)\s*\)", ddl, re.IGNORECASE)
-        if match is None or int(match.group(1)) >= SCORE_UPPER_BOUND:
-            return
-        logger.warning(
-            "votes 表的评分上限是 %s，低于当前支持的 %d；重建该表以支持更高分制（历史票保留）",
-            match.group(1),
-            SCORE_UPPER_BOUND,
-        )
-        connection.execute("ALTER TABLE votes RENAME TO votes_legacy")
-        connection.executescript(VOTES_TABLE_SCHEMA)
-        connection.execute(
-            "INSERT INTO votes (id, session_id, candidate_id, character_name, voter_id, voter_name, score, source_type, message_id, created_at, updated_at, message_time, message_sequence, received_at)"
-            " SELECT id, session_id, candidate_id, character_name, voter_id, voter_name, score, source_type, message_id, created_at, updated_at, message_time, message_sequence, received_at"
-            " FROM votes_legacy"
-        )
-        connection.execute("DROP TABLE votes_legacy")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_votes_session_candidate ON votes(session_id, candidate_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_votes_session_character ON votes(session_id, character_name)")
-        connection.commit()
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='uq_votes_legacy'").fetchone():
+            # Only pre-character databases may have multiple image votes per person.
+            db.execute("""DELETE FROM votes WHERE session_character_id IS NULL AND id NOT IN (
+                SELECT MAX(id) FROM votes WHERE session_character_id IS NULL
+                GROUP BY session_id, character_name, voter_id)""")
+        if rebuild or (bound and int(bound.group(1)) < SCORE_UPPER_BOUND):
+            db.execute("ALTER TABLE votes RENAME TO votes_legacy")
+            # executescript would commit the migration before the copy succeeds.
+            db.execute(VOTES_TABLE_SCHEMA.split(";")[0])
+            columns = ", ".join(row["name"] for row in db.execute("PRAGMA table_info(votes)"))
+            db.execute(f"INSERT INTO votes ({columns}) SELECT {columns} FROM votes_legacy")
+            db.execute("DROP TABLE votes_legacy")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_votes_session_candidate ON votes(session_id, candidate_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_votes_session_character ON votes(session_id, character_name)")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_votes_legacy ON votes(session_id, character_name, voter_id) "
+                   "WHERE session_character_id IS NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_votes_session_char_id "
+                   "ON votes(session_id, session_character_id, voter_id) WHERE session_character_id IS NOT NULL")
 
     async def close(self) -> None:
         async with self._lock:
@@ -230,8 +267,8 @@ class SQLiteStore:
                 interval_seconds, final_grace_seconds, score_min, score_max,
                 active_candidate_id, active_character, current_index, candidate_count, character_count,
                 output_path, created_at, started_at, finished_at, ai_summary, error_message, image_selection_json,
-                time_routing, vote_policy
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                time_routing, vote_policy, work_id, external_work_id, preheat_frozen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status=excluded.status,
                 project_name=excluded.project_name,
@@ -276,7 +313,7 @@ class SQLiteStore:
                 session.error_message,
                 json.dumps(asdict(session.image_selection), ensure_ascii=False) if session.image_selection else None,
                 int(session.time_routing),
-                session.vote_policy,
+                session.vote_policy, session.work_id, session.external_work_id, int(session.preheat_frozen),
             ),
         )
         if commit:
@@ -293,8 +330,8 @@ class SQLiteStore:
             """INSERT INTO candidates (
                 id, session_id, display_index, source_relative_path, source_filename,
                 display_title, sequence_number, source_size, character_name, send_status, sent_at,
-                message_id, message_time, message_sequence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                message_id, message_time, message_sequence, session_character_id, source_character_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 send_status=excluded.send_status,
                 sent_at=excluded.sent_at,
@@ -316,7 +353,7 @@ class SQLiteStore:
                     candidate.sent_at,
                     candidate.message_id,
                     candidate.message_time,
-                    candidate.message_sequence,
+                    candidate.message_sequence, candidate.session_character_id, candidate.source_character_id,
                 )
                 for candidate in candidates
             ],
@@ -361,16 +398,18 @@ class SQLiteStore:
 
     def _upsert_vote_sync(self, vote: Vote, policy: str = "last_wins") -> VoteWriteResult:
         connection = self._require_connection()
-        character = vote.character
-        if not character:
-            row = connection.execute(
-                "SELECT COALESCE(character_name, display_title) AS name FROM candidates WHERE id = ?",
-                (vote.candidate_id,),
-            ).fetchone()
-            character = str(row["name"]) if row is not None else vote.candidate_id
+        target = connection.execute(
+            "SELECT session_character_id, COALESCE(character_name, display_title) AS name "
+            "FROM candidates WHERE id=? AND session_id=?", (vote.candidate_id, vote.session_id)
+        ).fetchone()
+        if target is None:
+            raise ValueError("投票图片不属于此场次")
+        stable_id = target["session_character_id"]
+        character = target["name"] if stable_id else vote.character or target["name"]
         previous_row = connection.execute(
-            "SELECT * FROM votes WHERE session_id = ? AND character_name = ? AND voter_id = ?",
-            (vote.session_id, character, vote.voter_id),
+            "SELECT * FROM votes WHERE session_id=? AND voter_id=? AND session_character_id IS ? "
+            "AND (? IS NOT NULL OR character_name=?)",
+            (vote.session_id, vote.voter_id, stable_id, stable_id, character),
         ).fetchone()
         previous = int(previous_row["score"]) if previous_row is not None else None
         if previous_row is not None and not vote_wins(vote, self._vote_from_row(previous_row), policy):
@@ -378,9 +417,10 @@ class SQLiteStore:
         connection.execute(
             """INSERT INTO votes (
                 session_id, candidate_id, character_name, voter_id, voter_name, score, source_type,
-                message_id, created_at, updated_at, message_time, message_sequence, received_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id, character_name, voter_id) DO UPDATE SET
+                message_id, created_at, updated_at, message_time, message_sequence, received_at, session_character_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET
+                character_name=excluded.character_name,
                 candidate_id=excluded.candidate_id,
                 voter_name=excluded.voter_name,
                 score=excluded.score,
@@ -403,7 +443,7 @@ class SQLiteStore:
                 vote.updated_at,
                 vote.message_time,
                 vote.message_sequence,
-                vote.received_at,
+                vote.received_at, stable_id,
             ),
         )
         connection.commit()
@@ -484,6 +524,7 @@ class SQLiteStore:
             message_time=row["message_time"],
             message_sequence=row["message_sequence"],
             received_at=row["received_at"],
+            session_character_id=row["session_character_id"],
         )
 
     async def list_candidates(self, session_id: str) -> List[Candidate]:
@@ -493,7 +534,10 @@ class SQLiteStore:
     def _list_candidates_sync(self, session_id: str) -> List[Candidate]:
         connection = self._require_connection()
         rows = connection.execute(
-            "SELECT * FROM candidates WHERE session_id = ? ORDER BY display_index", (session_id,)
+            """SELECT c.*, COALESCE(NULLIF(TRIM(sc.short_note), ''), sc.description) AS bio
+               FROM candidates c LEFT JOIN session_characters sc
+               ON sc.id=c.session_character_id AND sc.session_id=c.session_id AND sc.is_frozen=1
+               WHERE c.session_id = ? ORDER BY c.display_index""", (session_id,)
         ).fetchall()
         return [
             Candidate(
@@ -506,6 +550,9 @@ class SQLiteStore:
                 sequence_number=row["sequence_number"],
                 source_size=row["source_size"],
                 character=row["character_name"],
+                session_character_id=row["session_character_id"],
+                source_character_id=row["source_character_id"],
+                character_bio=row["bio"],
                 send_status=SendStatus(row["send_status"]),
                 sent_at=row["sent_at"],
                 message_id=row["message_id"],
@@ -594,9 +641,215 @@ class SQLiteStore:
             image_selection=ImageSelectionSnapshot(**json.loads(row["image_selection_json"])) if row["image_selection_json"] else None,
             time_routing=bool(row["time_routing"]),
             vote_policy=row["vote_policy"],
+            work_id=row["work_id"],
+            external_work_id=row["external_work_id"],
+            preheat_frozen=bool(row["preheat_frozen"]),
         )
 
     def _require_connection(self) -> sqlite3.Connection:
         if self._connection is None:
             raise RuntimeError("SQLiteStore.initialize() must be awaited first")
         return self._connection
+
+    async def source_bindings(self, external_work_id, snapshot):
+        async with self._lock:
+            return await asyncio.to_thread(self._source_bindings_sync, external_work_id, snapshot)
+
+    def _source_bindings_sync(self, external_work_id, snapshot):
+        rows = self._require_connection().execute(
+            """SELECT c.source_character_id, c.external_character_id FROM characters c
+               JOIN works w ON w.id=c.work_id WHERE w.external_work_id=?
+               AND w.source_project_id IS ? AND (? IS NOT NULL OR w.project_path=?)
+               AND c.source_character_id IS NOT NULL""",
+            (external_work_id, snapshot.source_project_id, snapshot.source_project_id, snapshot.project_path),
+        )
+        return dict(rows)
+
+    async def confirm_catalog(self, snapshot, work, characters, sources):
+        async with self._lock:
+            return await self._finish_write(self._confirm_catalog_sync, snapshot, work, characters, sources)
+
+    def _confirm_catalog_sync(self, snapshot, work, characters, sources):
+        with self._require_connection() as db:
+            # Keep earlier bindings for sources absent from this scan of the same project.
+            prior = self._source_bindings_sync(work["workId"], snapshot)
+            sources = dict(sources)
+            scanned = {c.source_character_id for c in snapshot.candidates}
+            db.execute(
+                """INSERT INTO works (id, external_work_id, slug, title, title_original, aliases_json,
+                   source_project_id, project_name, project_path, editorial_status, community_ratings_enabled,
+                   external_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(external_work_id) DO UPDATE SET slug=excluded.slug, title=excluded.title,
+                   title_original=excluded.title_original, aliases_json=excluded.aliases_json,
+                   source_project_id=excluded.source_project_id, project_name=excluded.project_name,
+                   project_path=excluded.project_path, editorial_status=excluded.editorial_status,
+                   community_ratings_enabled=excluded.community_ratings_enabled,
+                   external_updated_at=excluded.external_updated_at, updated_at=CURRENT_TIMESTAMP""",
+                (uuid.uuid4().hex, work["workId"], work.get("slug"), work.get("titleCn") or
+                 work.get("titleOriginal") or snapshot.project_name, work.get("titleOriginal"),
+                 json.dumps(work.get("aliases") or []), snapshot.source_project_id, snapshot.project_name,
+                 snapshot.project_path, work.get("editorialStatus"), int(work.get("communityRatingsEnabled") is True),
+                 work.get("updatedAt")),
+            )
+            work_id = db.execute("SELECT id FROM works WHERE external_work_id=?", (work["workId"],)).fetchone()[0]
+            db.execute("UPDATE characters SET source_character_id=NULL WHERE work_id=?", (work_id,))
+            for source_id, key in prior.items():
+                if key not in sources and source_id not in scanned:
+                    sources[key] = source_id
+                    if key not in characters:
+                        db.execute("UPDATE characters SET source_character_id=? WHERE work_id=? AND external_character_id=?",
+                                   (source_id, work_id, key))
+            for key, row in characters.items():
+                db.execute(
+                    """INSERT INTO characters (id, work_id, external_character_id, source_character_id,
+                       name, name_original, aliases_json, role_type, gender, short_note, description,
+                       sort_order, external_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(work_id, external_character_id) DO UPDATE SET
+                       source_character_id=excluded.source_character_id, name=excluded.name,
+                       name_original=excluded.name_original, aliases_json=excluded.aliases_json,
+                       role_type=excluded.role_type, gender=excluded.gender, short_note=excluded.short_note,
+                       description=excluded.description, sort_order=excluded.sort_order,
+                       external_updated_at=excluded.external_updated_at, updated_at=CURRENT_TIMESTAMP""",
+                    (uuid.uuid4().hex, work_id, key, sources.get(key), row["name"], row.get("nameOriginal"),
+                     json.dumps(row.get("aliases") or []), row.get("roleType"), row.get("gender") or "unknown",
+                     row.get("shortNote"), row.get("description"), row.get("sortOrder") or 0, row.get("updatedAt")),
+                )
+            ids = dict(db.execute("SELECT external_character_id,id FROM characters WHERE work_id=?", (work_id,)))
+            return work_id, ids
+
+    async def create_session(self, session, candidates, bindings):
+        async with self._lock:
+            await self._finish_write(self._create_session_sync, session, candidates, bindings)
+
+    def _create_session_sync(self, session, candidates, bindings):
+        with self._require_connection() as db:
+            self._save_session_sync(session, commit=False)
+            seen = set()
+            for item in candidates:
+                key = item.session_character_id
+                if key in seen:
+                    continue
+                seen.add(key)
+                binding = bindings.get(key, {})
+                db.execute(
+                    """INSERT INTO session_characters (id, session_id, character_id, external_character_id,
+                       source_character_id, display_name, gender, short_note, description, match_status,
+                       display_order) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (key, session.id, binding.get("id"), binding.get("characterId"), item.source_character_id,
+                     item.character, binding.get("gender") or "unknown", binding.get("shortNote"),
+                     binding.get("description"), binding.get("match_status", "local"), len(seen)),
+                )
+            self._save_candidates_sync(candidates, commit=False)
+
+    async def work_project_path(self, external_id):
+        async with self._lock:
+            row = self._require_connection().execute(
+                "SELECT project_path FROM works WHERE external_work_id=?", (external_id,)
+            ).fetchone()
+            return row[0] if row else None
+
+    async def rating_rows(self, session_id):
+        async with self._lock:
+            return await asyncio.to_thread(self._rating_rows_sync, session_id)
+
+    def _rating_rows_sync(self, session_id):
+        return self._require_connection().execute(
+            """SELECT v.id AS vote_id, sc.external_character_id, v.session_character_id, v.voter_id, v.score,
+                      v.created_at, v.updated_at
+               FROM votes v JOIN session_characters sc ON sc.session_id=v.session_id AND sc.id=v.session_character_id
+               WHERE v.session_id=? AND sc.is_frozen=1 AND TRIM(sc.external_character_id)<>''
+               ORDER BY v.session_character_id, v.voter_id""", (session_id,)
+        ).fetchall()
+
+    async def sync_history(self, session_id):
+        async with self._lock:
+            return [dict(row) for row in self._require_connection().execute(
+                """SELECT COALESCE(batch_group_id,id) AS sync_run_id, batch_index, batch_total, mode, status, created_at, finished_at, summary_json,
+                   confirmation_expires_at FROM sync_runs WHERE session_id=? ORDER BY rowid DESC""", (session_id,)
+            )]
+
+    @staticmethod
+    def _clear_expired_sync(db):
+        # An in-flight commit and its preview must survive expiry until the HTTP result is saved.
+        # Earlier single-run payloads used identifying item IDs and cannot be replayed.
+        db.execute("""UPDATE sync_runs SET confirmation_token=NULL, payload_json=NULL,
+                   status=CASE WHEN status='previewed' THEN 'failed' ELSE status END
+                   WHERE status<>'pending' AND (confirmation_token IS NOT NULL OR payload_json IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM sync_runs AS active
+                                   WHERE active.preview_id=sync_runs.id AND active.status='pending')
+                   AND (batch_group_id IS NULL OR julianday(confirmation_expires_at) IS NULL
+                        OR julianday(confirmation_expires_at)<=julianday('now'))""")
+
+    async def clear_expired_sync(self):
+        async with self._lock:
+            with self._require_connection() as db:
+                self._clear_expired_sync(db)
+
+    async def save_sync_previews(self, batches):
+        async with self._lock:
+            await self._finish_write(self._save_sync_previews_sync, batches)
+
+    def _save_sync_previews_sync(self, batches):
+        with self._require_connection() as db:
+            for run, items in batches:
+                db.execute("""INSERT INTO sync_runs(id, session_id, mode, status, confirmation_token,
+                           confirmation_expires_at, payload_digest, payload_json, connector_origin, summary_json,
+                           batch_group_id, batch_index, batch_total, finished_at)
+                           VALUES (?,?,'dry_run','previewed',?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""", run)
+                self._save_sync_items(db, run[0], items)
+
+    @staticmethod
+    def _save_sync_items(db, run_id, items):
+        db.executemany("""INSERT INTO sync_items(sync_run_id, client_item_id, vote_id, session_character_id,
+                       external_character_id, raw_score, mapped_score, outcome) VALUES (?,?,?,?,?,?,?,?)""",
+                       ((run_id, *item) for item in items))
+
+    async def sync_batches(self, session_id, group_id, origin, mode):
+        async with self._lock:
+            return self._require_connection().execute(
+                """SELECT id,status,batch_total,summary_json,confirmation_expires_at FROM sync_runs
+                   WHERE session_id=? AND batch_group_id=? AND connector_origin=? AND mode=? ORDER BY batch_index""",
+                (session_id, group_id, origin, mode)).fetchall()
+
+    async def sync_item_rows(self, run_id):
+        async with self._lock:
+            return self._require_connection().execute(
+                """SELECT client_item_id,vote_id,session_character_id,external_character_id,raw_score,mapped_score,outcome
+                   FROM sync_items WHERE sync_run_id=? ORDER BY id""", (run_id,)).fetchall()
+
+    async def reserve_sync(self, session_id, preview_id, origin, now):
+        async with self._lock:
+            return await self._finish_write(self._reserve_sync_sync, session_id, preview_id, origin, now)
+
+    def _reserve_sync_sync(self, session_id, preview_id, origin, now):
+        with self._require_connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT * FROM sync_runs WHERE id=? AND session_id=? AND mode='dry_run'
+                              AND status='previewed' AND connector_origin=? AND confirmation_expires_at>?""",
+                             (preview_id, session_id, origin, now)).fetchone()
+            if not row:
+                raise ValueError("预览无效、已提交或已过期，请重新预览")
+            db.execute("""INSERT INTO sync_runs(id,session_id,preview_id,mode,status,idempotency_key,
+                       payload_json,payload_digest,connector_origin,confirmation_expires_at,batch_group_id,batch_index,batch_total)
+                       VALUES (?,?,?,'commit','pending',?,?,?,?,?,?,?,?) ON CONFLICT(preview_id) DO NOTHING""",
+                       (uuid.uuid4().hex, session_id, preview_id, str(uuid.uuid4()), row["payload_json"],
+                        row["payload_digest"], origin, row["confirmation_expires_at"], row["batch_group_id"],
+                        row["batch_index"], row["batch_total"]))
+            db.execute("UPDATE sync_runs SET status='pending',finished_at=NULL,error_message=NULL WHERE preview_id=?",
+                       (preview_id,))
+            return db.execute("SELECT * FROM sync_runs WHERE preview_id=?", (preview_id,)).fetchone()
+
+    async def finish_sync(self, run, status, summary, items):
+        async with self._lock:
+            await self._finish_write(self._finish_sync_sync, run, status, summary, items)
+
+    def _finish_sync_sync(self, run, status, summary, items):
+        with self._require_connection() as db:
+            changed = db.execute("""UPDATE sync_runs SET status=?,summary_json=?,finished_at=CURRENT_TIMESTAMP,
+                                 error_message=? WHERE id=? AND status='pending'""",
+                                 (status, json.dumps(summary), None if items else "提交未确认，可重试", run["id"]))
+            if changed.rowcount and items:
+                self._save_sync_items(db, run["id"], items)
+                db.execute("""UPDATE sync_runs SET status='succeeded',confirmation_token=NULL,payload_json=NULL
+                           WHERE id=?""", (run["preview_id"],))
+                db.execute("UPDATE sync_runs SET confirmation_token=NULL,payload_json=NULL WHERE id=?", (run["id"],))

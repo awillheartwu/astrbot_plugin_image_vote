@@ -2,15 +2,43 @@
 from __future__ import annotations
 
 import random
+import uuid
 from dataclasses import replace
 from typing import List, Sequence, Tuple
 
 from .models import Candidate
-from .project_scanner import derive_character
+from .project_scanner import derive_character, source_key
 
 
 def character_of(candidate: Candidate) -> str:
     return candidate.character or derive_character(candidate.display_title) or candidate.display_title
+
+
+def character_key(candidate: Candidate) -> str:
+    return candidate.session_character_id or character_of(candidate)
+
+
+def assign_characters(candidates):
+    """Assign one stable ID per source and distinct labels for name-based report viewers."""
+    names = {}
+    for item in candidates:
+        names.setdefault(source_key(item), character_of(item))
+    reserved = set(names.values())
+    used = set()
+    identities = {}
+    for key, name in names.items():
+        label = name
+        index = 1
+        while label in used:
+            index += 1
+            label = f"{name}（{index}）"
+            while label in reserved:
+                index += 1
+                label = f"{name}（{index}）"
+        used.add(label)
+        identities[key] = (uuid.uuid4().hex, label)
+    return tuple(replace(c, session_character_id=identities[source_key(c)][0],
+                         character=identities[source_key(c)][1]) for c in candidates)
 
 
 def select_character_images(
@@ -19,7 +47,7 @@ def select_character_images(
     """创建会话时抽选一次；保留人物与图的相对顺序，不修改扫描缓存。"""
     groups = {}
     for candidate in candidates:
-        groups.setdefault(character_of(candidate), []).append(candidate)
+        groups.setdefault(candidate.session_character_id or source_key(candidate), []).append(candidate)
     selected = []
     for group in groups.values():
         if maximum > 0 and len(group) > maximum:
@@ -44,13 +72,13 @@ def character_layout(candidates: Sequence[Candidate]) -> List[Tuple[int, int, in
     """
     totals = {}
     for item in candidates:
-        character = character_of(item)
+        character = character_key(item)
         totals[character] = totals.get(character, 0) + 1
     ordinals = {}
     seen = {}
     layout: List[Tuple[int, int, int]] = []
     for item in candidates:
-        character = character_of(item)
+        character = character_key(item)
         if character not in ordinals:
             ordinals[character] = len(ordinals) + 1
         seen[character] = seen.get(character, 0) + 1

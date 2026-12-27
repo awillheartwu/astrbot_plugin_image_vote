@@ -60,13 +60,30 @@ def _candidate_id(relative_path: str, size: int, mtime_ns: int) -> str:
 
 def _read_manifest(project_path: Path) -> Dict[str, object]:
     manifest_path = project_path / "project.json"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return {}
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return dict(payload) if isinstance(payload, dict) else {}
+
+
+def _identifier(value):
+    return str(value).strip() or None if type(value) in (str, int) else None
+
+
+def _source_ids(manifest):
+    result = {}
+    entries = manifest.get("entries")
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        filename = entry.get("filename") or entry.get("fileName") or entry.get("file")
+        source_id = _identifier(entry.get("characterId"))
+        if isinstance(filename, str) and source_id:
+            result[filename] = source_id
+    return result
 
 
 def _manifest_files(manifest: Dict[str, object]) -> Tuple[str, ...]:
@@ -98,6 +115,12 @@ def derive_character(display_title: str) -> str:
     return head or (display_title or "").strip()
 
 
+def source_key(candidate: Candidate) -> str:
+    if candidate.source_character_id:
+        return "source:" + candidate.source_character_id
+    return "name:" + (candidate.character or candidate.display_title)
+
+
 def scan_project(project_path: Path, recursive: bool = False, session_id: str = "snapshot") -> ProjectSnapshot:
     project_path = project_path.expanduser().resolve()
     if not project_path.is_dir():
@@ -126,6 +149,9 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
         parsed.append((path, relative, title, sequence, stat.st_size, stat.st_mtime_ns))
 
     manifest = _read_manifest(project_path)
+    project = manifest.get("project")
+    project = project if isinstance(project, dict) else {}
+    source_ids = _source_ids(manifest)
     manifest_files = _manifest_files(manifest)
     character_overrides = _manifest_characters(manifest)
     manifest_order = {str(Path(item)).replace("\\", "/"): index for index, item in enumerate(manifest_files)}
@@ -164,6 +190,7 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
                 display_title=override or title,
                 sequence_number=sequence,
                 source_size=size,
+                source_character_id=source_ids.get(relative) or source_ids.get(path.name),
                 character=override or derive_character(title),
             )
         )
@@ -172,7 +199,7 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
     character_order: List[str] = []
     by_character: Dict[str, List[Candidate]] = {}
     for candidate in candidates:
-        name = candidate.character or candidate.display_title
+        name = source_key(candidate)
         if name not in by_character:
             by_character[name] = []
             character_order.append(name)
@@ -182,7 +209,9 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
         candidate.display_index = display_index
 
     return ProjectSnapshot(
-        project_name=project_path.name,
+        project_name=_identifier(project.get("name")) or project_path.name,
+        source_project_id=_identifier(project.get("id")),
+        external_work_id=_identifier(project.get("externalWorkId")),
         project_path=str(project_path),
         candidates=tuple(candidates),
         invalid_files=tuple(invalid_files),

@@ -39,7 +39,9 @@
     browseRoot = "",
     browseRelative = "",
     refreshTimer = null,
-    requestEpoch = 0;
+    requestEpoch = 0,
+    preheatState = null,
+    syncState = null;
   const titles = {
     run: ["投票工作区", "从一组图片，到一份共同完成的评选记录。"],
     projects: ["图片项目", "登记容器内的图片目录，预检后开始投票。"],
@@ -69,6 +71,30 @@
     cleaned: "已清理",
     failed: "生成失败",
   };
+  const syncOutcomeLabels = {
+    created: "新增",
+    updated: "更新",
+    skippedZero: "跳过0分",
+    unbound: "未绑定",
+    notOptedIn: "未授权同步",
+    manualConflict: "保留手动分",
+    stale: "跳过旧记录",
+    invalidCharacter: "无效角色",
+  };
+  const preheatStatusLabels = {
+    exact: "精准",
+    fuzzy: "模糊",
+    manual: "手工",
+    unmatched: "未命中",
+  };
+  function formatSyncSummary(summary) {
+    if (!summary || typeof summary !== "object") return "无明细";
+    const parts = Object.entries(syncOutcomeLabels)
+      .filter(([key]) => typeof summary[key] === "number" && summary[key] > 0)
+      .map(([key, label]) => `${label} ${summary[key]}`);
+    const totalCount = typeof summary.total === "number" ? `共 ${summary.total} 条` : "";
+    return [totalCount, ...parts].filter(Boolean).join(" · ") || "无变更条目";
+  }
   const dirty = () =>
     config && JSON.stringify(draft) !== JSON.stringify(config.values);
   function toast(text) {
@@ -171,7 +197,7 @@
     );
   }
   function historyPage() {
-    return `<div class="toolbar history-filter"><input id="group-filter" placeholder="按群号筛选（回车或点筛选）" aria-label="按群号筛选" value="${esc(groupFilter)}"><button data-action="filter-history">筛选</button>${groupFilter ? `<span class="filter-state">筛选中：群 ${esc(groupFilter)} <button class="text-link" data-action="clear-filter">清除</button></span>` : ""}</div><div class="table-wrap"><table><thead><tr><th>项目 / 场次</th><th>群</th><th>投票</th><th>报告</th><th>操作</th></tr></thead><tbody>${sessions.map((r) => `<tr><td><b>${esc(r.project_name)}</b><br><small>${esc(formatTime(r.created_at))} · ${esc(r.short_id)}<br>${r.vote_count} 票 · ${r.sent_count}/${r.candidate_count} 张已发送</small></td><td>${esc(r.group_id)}</td><td><span class="status-label status-${esc(r.status.toLowerCase())}">${status[r.status] || esc(r.status)}</span></td><td><span class="badge neutral">${reportStatus[r.report_state]}</span>${r.report_error ? `<p class="error">${esc(r.report_error)}</p>` : ""}</td><td><div class="history-tools">${r.report_available || r.report_state === "ready" ? `<button class="download-action" data-action="download" data-id="${esc(r.id)}">下载</button><button class="quiet danger" data-action="cleanup" data-id="${esc(r.id)}">清理</button>` : ""}${["COMPLETED", "CANCELLED"].includes(r.status) && r.report_state !== "generating" ? `<button data-action="export" data-id="${esc(r.id)}">${r.report_state === "ready" ? "重新生成" : "生成报告"}</button>` : ""}${["COMPLETED", "CANCELLED", "FAILED"].includes(r.status) ? `<button class="quiet danger" data-action="purge" data-id="${esc(r.id)}">彻底删除</button>` : ""}</div></td></tr>`).join("")}</tbody></table>${sessions.length ? "" : (groupFilter ? '<div class="empty">没有符合条件的历史记录，可点上方「清除」恢复全部。</div>' : '<div class="empty"><h2>还没有场次记录</h2><p>完成一场投票后，报告会出现在这里。</p></div>')}</div><div id="pagination"><button data-action="previous" ${offset === 0 ? "disabled" : ""}>上一页</button><span class="subtle">共 ${total} 场 · 第 ${Math.floor(offset / 30) + 1} 页</span><button data-action="next" ${offset + 30 >= total ? "disabled" : ""}>下一页</button></div>`;
+    return `<div class="toolbar history-filter"><input id="group-filter" placeholder="按群号筛选（回车或点筛选）" aria-label="按群号筛选" value="${esc(groupFilter)}"><button data-action="filter-history">筛选</button>${groupFilter ? `<span class="filter-state">筛选中：群 ${esc(groupFilter)} <button class="text-link" data-action="clear-filter">清除</button></span>` : ""}</div><div class="table-wrap"><table><thead><tr><th>项目 / 场次</th><th>群</th><th>投票</th><th>报告</th><th>操作</th></tr></thead><tbody>${sessions.map((r) => `<tr><td><b>${esc(r.project_name)}</b>${r.preheat_frozen ? ' <span class="badge">已预热</span>' : ""}<br><small>${esc(formatTime(r.created_at))} · ${esc(r.short_id)}<br>${r.vote_count} 票 · ${r.sent_count}/${r.candidate_count} 张已发送</small></td><td>${esc(r.group_id)}</td><td><span class="status-label status-${esc(r.status.toLowerCase())}">${status[r.status] || esc(r.status)}</span></td><td><span class="badge neutral">${reportStatus[r.report_state]}</span>${r.report_error ? `<p class="error">${esc(r.report_error)}</p>` : ""}</td><td><div class="history-tools">${r.status === "COMPLETED" && r.preheat_frozen && config?.values?.external_connector_enabled ? `<button data-action="sync-open" data-id="${esc(r.id)}">同步评分</button>` : ""}${r.report_available || r.report_state === "ready" ? `<button class="download-action" data-action="download" data-id="${esc(r.id)}">下载</button><button class="quiet danger" data-action="cleanup" data-id="${esc(r.id)}">清理</button>` : ""}${["COMPLETED", "CANCELLED"].includes(r.status) && r.report_state !== "generating" ? `<button data-action="export" data-id="${esc(r.id)}">${r.report_state === "ready" ? "重新生成" : "生成报告"}</button>` : ""}${["COMPLETED", "CANCELLED", "FAILED"].includes(r.status) ? `<button class="quiet danger" data-action="purge" data-id="${esc(r.id)}">彻底删除</button>` : ""}</div></td></tr>`).join("")}</tbody></table>${sessions.length ? "" : (groupFilter ? '<div class="empty">没有符合条件的历史记录，可点上方「清除」恢复全部。</div>' : '<div class="empty"><h2>还没有场次记录</h2><p>完成一场投票后，报告会出现在这里。</p></div>')}</div><div id="pagination"><button data-action="previous" ${offset === 0 ? "disabled" : ""}>上一页</button><span class="subtle">共 ${total} 场 · 第 ${Math.floor(offset / 30) + 1} 页</span><button data-action="next" ${offset + 30 >= total ? "disabled" : ""}>下一页</button></div>`;
   }
   const categories = [
     ["voting", "投票规则"],
@@ -180,6 +206,8 @@
     ["ai", "AI 总结"],
     ["permissions", "使用权限"],
     ["maintenance", "恢复与维护"],
+    ["external_connector", "外部连接器"],
+    ["machine_api", "机器开场接口"],
   ];
   function field(key, definition) {
     const value = draft[key],
@@ -197,6 +225,8 @@
       input = `<select id="${id}" data-field="${key}"><option value="">跟随群的默认模型</option>${providers.map((p) => `<option value="${esc(p.id)}" ${value === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}${value && !providers.some((p) => p.id === value) ? `<option selected value="${esc(value)}">${esc(value)}（当前不可用）</option>` : ""}</select>`;
     else if (definition.type === "text" || definition.type === "list")
       input = `<textarea id="${id}" data-field="${key}" data-type="${definition.type}">${esc(Array.isArray(value) ? value.join("\n") : value)}</textarea>`;
+    else if (key === "external_connector_token" || key === "machine_api_secret")
+      input = `<input id="${id}" data-field="${key}" type="password" autocomplete="new-password" placeholder="留空保留已保存值" value="${esc(value)}">`;
     else
       input = `<input id="${id}" data-field="${key}" type="${definition.type === "int" ? "number" : "text"}" value="${esc(value)}">`;
     return `<div class="form-row"><div><label for="${id}">${esc(label)}</label><p class="field-description">${esc(definition.hint || "")}${["score_min", "score_max", "default_interval_seconds", "final_grace_seconds"].includes(key) ? " 用于以后开始的投票。" : ""}</p></div><div>${input}</div></div>`;
@@ -310,8 +340,108 @@
       `<div class="directory-list">${projects.map((p) => `<button data-action="preflight" data-project="${esc(p.name)}">${esc(p.name)}</button>`).join("")}</div>`,
     );
   }
+  function renderPreheatSection() {
+    if (!config?.values?.external_connector_enabled) return "";
+    const state = preheatState && preheatState.project === previewProject ? preheatState : null;
+    if (!state) {
+      return `<section class="subpanel" id="preheat-box"><div class="label-row"><div><b>外部资料预热（可选）</b><p class="subtle">拉取外部作品与角色简介并冻结映射，结场后可同步评分。</p></div><button type="button" data-action="preheat-preview">预热匹配</button></div><p id="preheat-error" class="error" role="alert"></p></section>`;
+    }
+    if (state.loading) {
+      return `<section class="subpanel" id="preheat-box"><b>正在匹配外部作品与角色…</b></section>`;
+    }
+    if (state.confirmed) {
+      return `<section class="subpanel" id="preheat-box"><div class="label-row"><div><b>已冻结外部映射</b><p class="subtle">作品：${esc(state.workTitle || state.confirmed.external_work_id)} · 已绑定 ${state.matchedCount}/${state.totalCount} 位角色</p></div><button type="button" data-action="preheat-reset">重新匹配</button></div></section>`;
+    }
+    const works = state.work_candidates || [];
+    const chars = state.character_candidates || [];
+    const items = state.items || [];
+    return `<section class="subpanel" id="preheat-box"><div class="label-row"><div><b>外部预热核对</b><p class="subtle">确认映射后将冻结到本场次。</p></div><button type="button" data-action="preheat-preview">重新拉取</button></div>${works.length ? `<label>外部作品<select id="preheat-work">${works.map((w) => `<option value="${esc(w.workId)}" ${state.work?.workId === w.workId ? "selected" : ""}>${esc(w.titleCn || w.titleOriginal || w.slug || w.workId)}（${w.characterCount ?? "—"} 角色）</option>`).join("")}</select></label>` : '<p class="subtle">未找到匹配的外部作品。</p>'}${items.length ? `<div class="preheat-list">${items.map((item) => `<div class="preheat-row"><span class="preheat-name"><b>${esc(item.display_name)}</b> <span class="badge neutral">${esc(preheatStatusLabels[item.match_status] || item.match_status)}</span></span><select data-preheat-key="${esc(item.key)}"><option value="">不绑定外部角色</option>${chars.map((c) => `<option value="${esc(c.characterId)}" ${item.external_character_id === c.characterId ? "selected" : ""}>${esc(c.name)}${c.nameOriginal ? " / " + esc(c.nameOriginal) : ""}</option>`).join("")}</select></div>`).join("")}</div>` : ""}<p id="preheat-error" class="error" role="alert"></p><div class="actions" style="margin-top:12px">${state.preview_id ? '<button type="button" class="primary" data-action="preheat-confirm">确认并冻结映射</button>' : ""}<button type="button" data-action="preheat-reset">跳过预热</button></div></section>`;
+  }
+  function updatePreheatBox() {
+    const box = $("#preheat-box");
+    if (!box) return;
+    box.outerHTML = renderPreheatSection();
+  }
+  async function runPreheatPreview(externalWorkId = null) {
+    if (!previewProject) return;
+    preheatState = { project: previewProject, loading: true };
+    updatePreheatBox();
+    try {
+      const body = { project: previewProject };
+      if (externalWorkId) body.external_work_id = externalWorkId;
+      const data = await api("preheat/preview", body);
+      preheatState = {
+        project: previewProject,
+        loading: false,
+        ...data,
+      };
+      updatePreheatBox();
+    } catch (error) {
+      preheatState = null;
+      updatePreheatBox();
+      if ($("#preheat-error")) $("#preheat-error").textContent = error.message;
+    }
+  }
+  async function confirmPreheat() {
+    if (!preheatState?.preview_id) return;
+    const items = [...document.querySelectorAll("[data-preheat-key]")].map((sel) => ({
+      key: sel.dataset.preheatKey,
+      external_character_id: sel.value || null,
+    }));
+    try {
+      const confirmed = await api("preheat/confirm", {
+        preview_id: preheatState.preview_id,
+        project: previewProject,
+        external_work_id: preheatState.work?.workId,
+        items,
+      });
+      const matchedCount = items.filter((item) => item.external_character_id).length;
+      preheatState = {
+        project: previewProject,
+        workTitle: preheatState.work?.titleCn || preheatState.work?.titleOriginal || confirmed.external_work_id,
+        matchedCount,
+        totalCount: items.length,
+        confirmed,
+      };
+      updatePreheatBox();
+      toast("已冻结外部角色映射");
+    } catch (error) {
+      if ($("#preheat-error")) $("#preheat-error").textContent = error.message;
+    }
+  }
+  function renderSyncModal() {
+    if (!syncState) return;
+    const { sessionId, projectName, history, preview, result, error, loading } = syncState;
+    const historyHtml = history?.length
+      ? `<details><summary>历史同步记录（${history.length} 条）</summary><div class="sync-history">${history.slice(0, 8).map((row) => `<p class="subtle">${esc(formatTime(row.created_at))} · ${esc(row.mode)} · <b>${esc(row.status)}</b> · ${esc(formatSyncSummary(row.summary))}</p>`).join("")}</div></details>`
+      : '<p class="subtle">该场次暂无同步历史。</p>';
+    const previewHtml = preview
+      ? `<div class="subpanel"><b>预览结果（未写入远端）</b><p class="subtle">${esc(formatSyncSummary(preview.summary))}</p><p class="subtle">分批数：${preview.batch_count || 1} · 确认截止：${esc(formatTime(preview.confirmation_expires_at))}</p><div class="actions" style="margin-top:12px"><button type="button" class="primary" data-action="sync-commit" data-id="${esc(sessionId)}" data-run-id="${esc(preview.sync_run_id)}" ${loading ? "disabled" : ""}>确认提交同步</button></div></div>`
+      : "";
+    const resultHtml = result
+      ? `<div class="subpanel"><b>提交结果：${esc(result.status)}</b><p class="subtle">${esc(formatSyncSummary(result.summary))}</p></div>`
+      : "";
+    modal(
+      "同步评分 · " + (projectName || sessionId),
+      `<p class="subtle">仅回写已冻结且已完成的 10 分制场次；0 分自动跳过，不覆盖手动评分与评论。</p>${previewHtml}${resultHtml}${historyHtml}${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}<div class="actions"><button type="button" data-action="close">关闭</button><button type="button" class="primary" data-action="sync-preview" data-id="${esc(sessionId)}" ${loading ? "disabled" : ""}>${loading ? "处理中…" : preview ? "重新预览" : "预览同步结果"}</button></div>`,
+    );
+  }
+  async function openSyncModal(sessionId) {
+    const row = sessions.find((s) => s.id === sessionId);
+    syncState = { sessionId, projectName: row?.project_name || sessionId, history: [], preview: null, result: null, error: "", loading: true };
+    renderSyncModal();
+    try {
+      syncState.history = await get("sessions/sync/history", { session_id: sessionId });
+    } catch (error) {
+      syncState.error = error.message;
+    } finally {
+      syncState.loading = false;
+      renderSyncModal();
+    }
+  }
   async function preflight(name) {
     previewProject = name;
+    preheatState = null;
     modal("预检 · " + name, `<p>正在读取图片数量、评分规则与目录状态…</p><p class="subtle">图片会在基本信息就绪后逐张加载，不影响预检。</p>`);
     const revision = modalRevision;
     const groupsRequest = get("groups", {}).then(groups => ({groups}), error => ({error}));
@@ -320,7 +450,7 @@
       if (!$("#modal").open || revision !== modalRevision) return;
       modal(
         "预检 · " + name,
-        `<div class="facts"><span><b>${p.character_count}</b>个人物</span><span><b>${p.count}</b>张图片</span><span><b>${(p.total_size / 1024 / 1024).toFixed(1)}</b>MB</span><span><b>${Math.ceil(p.estimated_seconds / 60)}</b>分钟</span></div><p class="subtle">人物按首次出现排序，组内保持原顺序 · 评分 ${p.score_min}–${p.score_max} · 人物间隔 ${p.interval_seconds}秒（${p.interval_source === "project" ? "项目设置" : "全局默认"}）</p>${p.image_selection ? `<p class="subtle">${esc(p.image_selection)}</p>` : ""}<div class="project-thumbs">${p.first.map(c => `<figure class="preflight-thumb"><img data-thumb-project="${esc(name)}" data-thumb-index="${c.display_index}" data-thumb-size="preview" alt="${esc(c.display_title)}"><figcaption>图片加载中…</figcaption></figure>`).join("")}</div><details><summary>扫描明细</summary><p>首批：${p.first.map((c) => esc(c.source_filename)).join("、")}</p><p>末批：${p.last.map(esc).join("、")}</p><p>非图片文件：${p.invalid_files.map(esc).join("、") || "无"}</p><p>${p.warnings.map(esc).join("；")}</p></details>${!p.output_writable ? '<p class="error">输出目录不可写，请先调整路径设置。</p>' : ""}<label>目标群<select id="start-group" disabled><option>正在读取群列表…</option></select></label><p id="group-loading" class="subtle" role="status">群列表加载不影响图片浏览。</p><p id="start-error" class="error" role="alert"></p><div class="actions"><button data-action="close">返回</button><button class="primary" data-action="confirm-start" disabled>开始向选定群发送图片</button></div>`,
+        `<div class="facts"><span><b>${p.character_count}</b>个人物</span><span><b>${p.count}</b>张图片</span><span><b>${(p.total_size / 1024 / 1024).toFixed(1)}</b>MB</span><span><b>${Math.ceil(p.estimated_seconds / 60)}</b>分钟</span></div><p class="subtle">人物按首次出现排序，组内保持原顺序 · 评分 ${p.score_min}–${p.score_max} · 人物间隔 ${p.interval_seconds}秒（${p.interval_source === "project" ? "项目设置" : "全局默认"}）</p>${p.image_selection ? `<p class="subtle">${esc(p.image_selection)}</p>` : ""}<div class="project-thumbs">${p.first.map(c => `<figure class="preflight-thumb"><img data-thumb-project="${esc(name)}" data-thumb-index="${c.display_index}" data-thumb-size="preview" alt="${esc(c.display_title)}"><figcaption>图片加载中…</figcaption></figure>`).join("")}</div><details><summary>扫描明细</summary><p>首批：${p.first.map((c) => esc(c.source_filename)).join("、")}</p><p>末批：${p.last.map(esc).join("、")}</p><p>非图片文件：${p.invalid_files.map(esc).join("、") || "无"}</p><p>${p.warnings.map(esc).join("；")}</p></details>${renderPreheatSection()}${!p.output_writable ? '<p class="error">输出目录不可写，请先调整路径设置。</p>' : ""}<label>目标群<select id="start-group" disabled><option>正在读取群列表…</option></select></label><p id="group-loading" class="subtle" role="status">群列表加载不影响图片浏览。</p><p id="start-error" class="error" role="alert"></p><div class="actions"><button data-action="close">返回</button><button class="primary" data-action="confirm-start" disabled>开始向选定群发送图片</button></div>`,
       );
       const populatedRevision = modalRevision;
       decorateControls();
@@ -476,10 +606,15 @@
         case "confirm-start":
           b.disabled = true;
           try {
-            await api("sessions/start", {
+            const startBody = {
               project: previewProject,
               umo: $("#start-group").value,
-            });
+            };
+            if (preheatState?.project === previewProject && preheatState?.confirmed?.preheat_id) {
+              startBody.preheat_id = preheatState.confirmed.preheat_id;
+            }
+            await api("sessions/start", startBody);
+            preheatState = null;
             close();
             location.hash = "run";
             await refresh();
@@ -487,6 +622,55 @@
           } catch (error) {
             $("#start-error").textContent = error.message;
             b.disabled = false;
+          }
+          break;
+        case "preheat-preview":
+          await runPreheatPreview($("#preheat-work")?.value || null);
+          break;
+        case "preheat-confirm":
+          await confirmPreheat();
+          break;
+        case "preheat-reset":
+          preheatState = null;
+          updatePreheatBox();
+          break;
+        case "sync-open":
+          await openSyncModal(b.dataset.id);
+          break;
+        case "sync-preview":
+          if (!syncState) break;
+          syncState.loading = true;
+          syncState.error = "";
+          syncState.result = null;
+          renderSyncModal();
+          try {
+            syncState.preview = await api("sessions/sync/preview", { session_id: b.dataset.id });
+            syncState.history = await get("sessions/sync/history", { session_id: b.dataset.id });
+          } catch (error) {
+            syncState.error = error.message;
+          } finally {
+            syncState.loading = false;
+            renderSyncModal();
+          }
+          break;
+        case "sync-commit":
+          if (!syncState) break;
+          syncState.loading = true;
+          syncState.error = "";
+          renderSyncModal();
+          try {
+            syncState.result = await api("sessions/sync/commit", {
+              session_id: b.dataset.id,
+              sync_run_id: b.dataset.runId,
+            });
+            syncState.preview = null;
+            syncState.history = await get("sessions/sync/history", { session_id: b.dataset.id });
+            toast("评分同步已提交：" + syncState.result.status);
+          } catch (error) {
+            syncState.error = error.message;
+          } finally {
+            syncState.loading = false;
+            renderSyncModal();
           }
           break;
         case "unregister":
@@ -621,6 +805,11 @@
       }
     } catch (error) {
       toast(error.message);
+    }
+  });
+  document.addEventListener("change", async (e) => {
+    if (e.target.id === "preheat-work") {
+      await runPreheatPreview(e.target.value);
     }
   });
   document.addEventListener("keydown", (e) => {

@@ -42,7 +42,9 @@ class ConfigConflict(ValueError):
 class WorkspaceService:
     def __init__(self, plugin):
         self.plugin = plugin
-        self.preheat = PreheatService(plugin)
+        if getattr(plugin, "preheat", None) is None:
+            plugin.preheat = PreheatService(plugin)
+        self.preheat = plugin.preheat
         self.lock = asyncio.Lock()
         self.group_cache = []
         self._groups_at = 0

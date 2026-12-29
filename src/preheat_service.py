@@ -109,6 +109,10 @@ class ConfirmedPreheat:
     external_work_id: str
     bindings: dict
 
+    @property
+    def project_path(self):
+        return self.fingerprint[0]
+
     def validate(self, snapshot):
         if self.fingerprint != _fingerprint(snapshot):
             raise ValueError("项目已变化，请重新预热")

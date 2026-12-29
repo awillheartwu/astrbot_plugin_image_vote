@@ -32,6 +32,8 @@ _image_processor_module = _internal("src.image_processor")
 _ai_module = _internal("src.ai_summary_service")
 _avatar_module = _internal("src.avatar_service")
 _activity_module = _internal("src.report_activity")
+_preheat_command = _internal("src.preheat_command")
+_preheat_service = _internal("src.preheat_service")
 _workspace_module = _internal("src.workspace_api")
 _models_module = _internal("src.models")
 _character_service_module = _internal("src.character_service")
@@ -117,6 +119,8 @@ class ImageVotePlugin(Star):
         self._session_probe_cache: Dict[str, float] = {}
         self._config_checked_at = 0.0
         self._maintenance_task = None
+        self.preheat = _preheat_service.PreheatService(self)
+        self.preheat_command = _preheat_command.PreheatCommand(self)
         self.workspace_api = None
         self.store = None
         self.session_manager = None
@@ -363,7 +367,15 @@ class ImageVotePlugin(Star):
         self._ensure_config()
         command, argument_text = self._parse_command(get_event_text(event))
         if not command:
-            yield self._plain_result(event, "用法：/vote <项目名>，或 /vote list、/vote check <项目名>")
+            yield self._plain_result(
+                event, "用法：/vote <项目名>，或 /vote list、/vote check <项目名>\n管理员" + _preheat_command.USAGE
+            )
+            return
+        if command == "preheat":
+            if not is_admin_event(event):
+                yield self._plain_result(event, "只有 AstrBot 管理员可以执行此操作。")
+                return
+            yield self._plain_result(event, await self.preheat_command.run(argument_text))
             return
         if command == "list":
             registered = self.project_service.list_registered()
@@ -498,18 +510,22 @@ class ImageVotePlugin(Star):
         if not argument_text:
             yield self._plain_result(event, "用法：/vote <项目名>")
             return
-        if self.settings.admin_only_start and not is_admin_event(event):
+        admin = is_admin_event(event)
+        if self.settings.admin_only_start and not admin:
             yield self._plain_result(event, "只有 AstrBot 管理员可以启动投票。")
             return
         try:
-            session = await self.application.start_session(
-                group_id, get_unified_message_origin(event), argument_text
-            )
+            umo = get_unified_message_origin(event)
+            if admin:
+                session, preheat_note = await self.preheat_command.start(group_id, umo, argument_text)
+            else:
+                session = await self.application.start_session(group_id, umo, argument_text)
+                preheat_note = ""
             yield self._plain_result(
                 event,
                 "%s\n发送方式：%s\n人物间隔：%d 秒\n评分范围：%d-%d\n预计耗时：%s"
                 % (
-                    build_start_summary(session),
+                    build_start_summary(session) + preheat_note,
                     self._send_mode_label(),
                     session.interval_seconds,
                     self.settings.score_min,
@@ -638,6 +654,7 @@ class ImageVotePlugin(Star):
         if head in {
             "list",
             "check",
+            "preheat",
             "status",
             "pause",
             "resume",

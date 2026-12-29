@@ -178,6 +178,13 @@ class VoteWriteResult:
 
 
 @dataclass(frozen=True)
+class SourceCharacter:
+    name: Optional[str] = None
+    original_name: Optional[str] = None
+    aliases: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProjectSnapshot:
     project_name: str
     project_path: str
@@ -188,6 +195,7 @@ class ProjectSnapshot:
     total_size: int = 0
     source_project_id: Optional[str] = None
     external_work_id: Optional[str] = None
+    character_catalog: Dict[str, SourceCharacter] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

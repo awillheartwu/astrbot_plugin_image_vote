@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .models import Candidate, ProjectSnapshot
+from .models import Candidate, ProjectSnapshot, SourceCharacter
 
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -86,6 +86,27 @@ def _source_ids(manifest):
     return result
 
 
+def _character_catalog(manifest) -> Dict[str, SourceCharacter]:
+    def clean(value):
+        return (value.strip() or None) if isinstance(value, str) else None
+
+    result = {}
+    rows = manifest.get("characterCatalog")
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        source_id = _identifier(row.get("id"))
+        if not source_id:
+            continue
+        aliases = row.get("aliases")
+        result[source_id] = SourceCharacter(
+            name=clean(row.get("name")),
+            original_name=clean(row.get("originalName")),
+            aliases=tuple(filter(None, map(clean, aliases))) if isinstance(aliases, list) else (),
+        )
+    return result
+
+
 def _manifest_files(manifest: Dict[str, object]) -> Tuple[str, ...]:
     files = manifest.get("files")
     if not isinstance(files, list):
@@ -152,6 +173,7 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
     project = manifest.get("project")
     project = project if isinstance(project, dict) else {}
     source_ids = _source_ids(manifest)
+    catalog = _character_catalog(manifest)
     manifest_files = _manifest_files(manifest)
     character_overrides = _manifest_characters(manifest)
     manifest_order = {str(Path(item)).replace("\\", "/"): index for index, item in enumerate(manifest_files)}
@@ -179,7 +201,10 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
     for display_index, item in enumerate(parsed, start=1):
         path, relative, title, sequence, size, mtime_ns = item
         # manifest 指定人物时，展示标题也用它，避免报告里出现带前缀与哈希的原始文件名。
+        source_id = source_ids.get(relative) or source_ids.get(path.name)
         override = character_overrides.get(path.name)
+        if not override and source_id in catalog:
+            override = catalog[source_id].name
         candidates.append(
             Candidate(
                 id=_candidate_id(relative, size, mtime_ns),
@@ -190,7 +215,7 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
                 display_title=override or title,
                 sequence_number=sequence,
                 source_size=size,
-                source_character_id=source_ids.get(relative) or source_ids.get(path.name),
+                source_character_id=source_id,
                 character=override or derive_character(title),
             )
         )
@@ -214,6 +239,7 @@ def scan_project(project_path: Path, recursive: bool = False, session_id: str = 
         external_work_id=_identifier(project.get("externalWorkId")),
         project_path=str(project_path),
         candidates=tuple(candidates),
+        character_catalog=catalog,
         invalid_files=tuple(invalid_files),
         warnings=tuple(warnings),
         sort_mode=sort_mode,

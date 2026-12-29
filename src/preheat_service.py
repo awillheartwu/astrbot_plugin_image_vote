@@ -1,36 +1,85 @@
 """Administrator review before a session. Only server-side catalogue data is frozen."""
 import asyncio
+import re
 import secrets
 import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .external_connector import ExternalConnector
+from .models import SourceCharacter
 from .project_scanner import source_key
 
 
 def _fingerprint(snapshot):
     return (snapshot.project_path, snapshot.source_project_id, snapshot.project_name,
-            snapshot.external_work_id, tuple((c.id, source_key(c), c.character) for c in snapshot.candidates))
+            snapshot.external_work_id, tuple(sorted(snapshot.character_catalog.items())),
+            tuple((c.id, source_key(c), c.character) for c in snapshot.candidates))
 
 
 def _normalize(value):
     return "".join((value or "").casefold().split())
 
 
-def _suggest(name, previous, characters):
-    if previous in characters:
-        return previous, "exact"
-    scores = []
-    query = _normalize(name)
+def _match_keys(characters):
+    result = {}
     for key, row in characters.items():
         names = [row["name"], row.get("nameOriginal"), *(row.get("aliases") or [])]
-        score = max((SequenceMatcher(None, query, _normalize(n)).ratio() for n in names if n), default=0)
-        scores.append((score, key))
-    scores.sort(reverse=True)
-    if not scores or scores[0][0] < 0.72 or (len(scores) > 1 and scores[0][0] == scores[1][0]):
-        return None, "unmatched"
-    return scores[0][1], "exact" if scores[0][0] == 1 else "fuzzy"
+        names = [name.strip() for name in names if name and name.strip()]
+        first = {_normalize(re.split(r"[\s·・_-]+", name, maxsplit=1)[0]) for name in names}
+        result[key] = ({_normalize(name) for name in names}, first)
+    return result
+
+
+def _suggest(name, source, previous, characters):
+    if previous in characters:
+        return previous, "exact", 4
+
+    queries = {_normalize(name), _normalize(source.original_name)} - {""}
+    exact = queries.union(map(_normalize, source.aliases))
+    hits = [key for key, (names, _) in characters.items() if names & exact]
+    if hits:
+        return (hits[0], "exact", 3) if len(hits) == 1 else (None, "unmatched", 0)
+
+    short = {query for query in queries if len(query) >= 2}
+    hits = [key for key, (_, first) in characters.items() if first & short]
+    if len(hits) == 1:
+        return hits[0], "fuzzy", 2
+
+    best, winners = 0, set()
+    for key, (names, _) in characters.items():
+        for query in queries:
+            for target in names:
+                length = min(len(query), len(target))
+                # A single insertion into a three-letter name already scores 0.857.
+                if length <= 3:
+                    continue
+                score = SequenceMatcher(None, query, target).ratio()
+                if score < (0.84 if length <= 5 else 0.78):
+                    continue
+                if score > best:
+                    best, winners = score, {key}
+                elif score == best:
+                    winners.add(key)
+    if len(winners) == 1:
+        return winners.pop(), "fuzzy", 1
+    return None, "unmatched", 0
+
+
+def _resolve_collisions(items):
+    groups = {}
+    for item in items:
+        target = item["external_character_id"]
+        if target is not None:
+            groups.setdefault(target, []).append(item)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        exact = [item for item in group if item["match_status"] == "exact"]
+        winner = exact[0] if len(exact) == 1 else None
+        for item in group:
+            if item is not winner:
+                item.update(external_character_id=None, match_status="unmatched")
 
 
 def _catalog(rows, key):
@@ -119,14 +168,17 @@ class PreheatService:
         _catalog([work], "workId")
         characters = _catalog(data.get("characters"), "characterId")
         previous = await self.plugin.store.source_bindings(work_id, snapshot)
+        match_keys = _match_keys(characters)
         items = {}
         for candidate in snapshot.candidates:
             key = source_key(candidate)
             if key not in items:
                 name = candidate.character or candidate.display_title
-                target, status = _suggest(name, previous.get(candidate.source_character_id), characters)
+                source = snapshot.character_catalog.get(candidate.source_character_id, SourceCharacter())
+                target, status, _ = _suggest(name, source, previous.get(candidate.source_character_id), match_keys)
                 items[key] = dict(key=key, source_character_id=candidate.source_character_id,
                                   display_name=name, external_character_id=target, match_status=status)
+        _resolve_collisions(items.values())
         review = (project, _fingerprint(snapshot), work, characters, items)
         return dict(response, work=work, items=list(items.values()), character_candidates=list(characters.values()),
                     preview_id=self._remember(review, config))

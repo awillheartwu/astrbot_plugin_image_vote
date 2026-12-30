@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, Optional
 
@@ -8,6 +9,10 @@ from .logging_utils import get_logger
 from .models import Session, SessionStatus
 
 logger = get_logger()
+
+
+class SessionManagerClosed(RuntimeError):
+    pass
 
 
 class SessionAlreadyActiveError(RuntimeError):
@@ -104,6 +109,7 @@ class ManagedSession:
     session: Session
     control: SessionControl
     task: asyncio.Task
+    cancelling: bool = False
 
 
 Runner = Callable[[Session, SessionControl], Awaitable[None]]
@@ -115,9 +121,34 @@ class SessionManager:
     def __init__(self):
         self._sessions: Dict[str, ManagedSession] = {}
         self._lock = asyncio.Lock()
+        self._closing = False
+        self._operations = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    def begin_shutdown(self):
+        self._closing = True
+
+    def _require_open(self):
+        if self._closing:
+            raise SessionManagerClosed("投票插件正在关闭")
+
+    @contextmanager
+    def operation(self):
+        """跟踪命令和各入口的开场准备，直到落库或取消清理完成。"""
+        self._require_open()
+        self._operations += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._operations -= 1
+            if not self._operations:
+                self._idle.set()
 
     async def start(self, session: Session, runner: Runner) -> None:
         async with self._lock:
+            self._require_open()
             if session.group_id in self._sessions:
                 raise SessionAlreadyActiveError("group already has an active vote session")
             control = SessionControl()
@@ -167,18 +198,35 @@ class SessionManager:
     async def stop(self, group_id: str, umo: str = "") -> Session:
         managed = await self._get(group_id, umo)
         managed.control.request_stop()
-        managed.task.cancel()
-        await asyncio.gather(managed.task, return_exceptions=True)
+        await self._cancel_and_wait([managed])
         return managed.session
+
+    def current_for_group(self, group_id: str) -> Optional[ManagedSession]:
+        """同一事件循环中同步捕获收票对象，跨 await 后须重新核对身份。"""
+        return self._sessions.get(group_id)
 
     async def active_for_group(self, group_id: str) -> Optional[ManagedSession]:
         async with self._lock:
             return self._sessions.get(group_id)
 
     async def shutdown(self) -> None:
+        self.begin_shutdown()
         async with self._lock:
             sessions = list(self._sessions.values())
+        await self._cancel_and_wait(sessions)
+        await self._idle.wait()
+
+    async def _cancel_and_wait(self, sessions) -> None:
         for managed in sessions:
-            managed.task.cancel()
+            # stop and shutdown may overlap. Cancel once and share the runner's cleanup.
+            if not managed.cancelling:
+                managed.cancelling = True
+                managed.task.cancel()
         if sessions:
-            await asyncio.gather(*(managed.task for managed in sessions), return_exceptions=True)
+            await asyncio.gather(*(asyncio.shield(m.task) for m in sessions), return_exceptions=True)
+            # 首次调度前取消不会进入 _run 的 finally。仅移除本次取消的实例。
+            async with self._lock:
+                for managed in sessions:
+                    group_id = managed.session.group_id
+                    if self._sessions.get(group_id) is managed:
+                        self._sessions.pop(group_id)

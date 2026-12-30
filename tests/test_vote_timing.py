@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from main import ImageVotePlugin
 from src.application import VoteApplication
@@ -64,14 +65,14 @@ class VoteTimingTest(unittest.IsolatedAsyncioTestCase):
     async def cast(self, second, seq, score="10", reply=None, voter="u1"):
         return await self.app.record_vote(
             self.session, self.candidates, score, voter, "voter", self.candidates[-1],
-            reply=reply, message_id="m%s" % seq,
+            reply=reply, message_id="m%s" % seq, umo="umo",
             stamp=MessageStamp(moment(second), moment(second), str(seq)),
         )
 
     async def test_delayed_votes_respect_windows_gaps_and_outside_window_replies(self):
         self.assertIsNone(await self.app.record_vote(
             self.session, self.candidates, "3", "old", "voter", self.candidates[-1],
-            stamp=MessageStamp("2026-10-19T10:00:00+00:00"),
+            umo="umo", stamp=MessageStamp("2026-10-19T10:00:00+00:00"),
         ))
         # This event is processed with B active, but arrived before A's send acknowledgement.
         decision = await self.cast(10, 110)
@@ -129,6 +130,45 @@ class VoteTimingTest(unittest.IsolatedAsyncioTestCase):
                 duplicate = await self.store.apply_vote(vote, policy)
                 self.assertFalse(duplicate.accepted)
 
+    async def test_cutoff_during_window_read_keeps_admitted_vote(self):
+        read = self.store.list_vote_windows
+
+        async def during_cutoff(session_id):
+            self.session.status = SessionStatus.FINALIZING
+            self.session.finished_at = moment(40)
+            return await read(session_id)
+
+        self.store.list_vote_windows = during_cutoff
+        decision = await self.cast(35, 350)
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.character, "B")
+        self.assertEqual(self.session.status, SessionStatus.FINALIZING)
+        self.assertEqual(len(await self.store.list_votes("s1")), 1)
+
+    async def test_late_cleanup_cannot_release_new_send_or_reopen_old_votes(self):
+        activity = self.app.vote_activity
+        activity.reopen("g1", self.session.id)
+        await activity.seal(self.session)
+        activity.reopen("g1", "s2")
+        activity.start_send("g1")
+        waiting = asyncio.create_task(activity.wait_for_send("g1"))
+        try:
+            await asyncio.sleep(0)
+            await self.app._cancel_session(self.session)
+            await asyncio.sleep(0)
+            self.assertFalse(waiting.done())
+            stale = await self.store.get_session("s1")
+            stale.status = SessionStatus.RUNNING
+            stale.finished_at = None
+            self.assertIsNone(await asyncio.wait_for(self.app.record_vote(
+                stale, self.candidates, "3", "u", "voter", self.candidates[-1],
+                stamp=MessageStamp(moment(12)), umo="umo",
+            ), 1))
+            self.assertEqual(await self.store.list_votes("s1"), [])
+        finally:
+            activity.finish_send("g1", "s2")
+            await asyncio.wait_for(waiting, 1)
+
     async def test_cancelled_sqlite_write_finishes_before_final_snapshot(self):
         entered, release = threading.Event(), threading.Event()
         original = self.store._upsert_vote_sync
@@ -179,6 +219,122 @@ class VoteTimingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class VoteFinalizationTest(unittest.IsolatedAsyncioTestCase):
+    async def make_plugin(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        plugin = ImageVotePlugin(SimpleNamespace(get_plugin_data_dir=lambda _: root / "state"), {
+            "input_root": str(root / "projects"), "output_root": str(root / "reports"),
+        })
+        await plugin.store.initialize()
+        self.addAsyncCleanup(plugin.terminate)
+        return plugin
+
+    @staticmethod
+    def chat_event():
+        return SimpleNamespace(
+            message_str="3", created_at=time.time(), unified_msg_origin="umo",
+            message_obj=SimpleNamespace(group_id="g1", self_id="bot", message_id="m1",
+                                        sender=SimpleNamespace(user_id="u1", nickname="voter")),
+        )
+
+    async def test_replacement_during_candidate_read_drops_old_message(self):
+        plugin = await self.make_plugin()
+        entered, release, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        old = Session("old", "AAAA", "g1", "umo", "demo", "", SessionStatus.RUNNING)
+        new = Session("new", "BBBB", "g1", "umo", "demo", "", SessionStatus.RUNNING)
+
+        async def read(session_id):
+            entered.set()
+            await release.wait()
+            return [Candidate("c", session_id, 1, "a.png", "a.png", "A", None, 1)]
+
+        plugin.store.list_candidates = read
+        plugin.application.record_vote = AsyncMock(return_value=None)
+        await plugin.session_manager.start(old, lambda *_: finish.wait())
+        managed = await plugin.session_manager.active_for_group("g1")
+        handler = asyncio.create_task(plugin.on_group_message(self.chat_event()))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            finish.set()
+            await asyncio.wait_for(managed.task, 1)
+            await plugin.session_manager.start(new, lambda *_: asyncio.Event().wait())
+            release.set()
+            await asyncio.wait_for(handler, 1)
+            plugin.application.record_vote.assert_not_awaited()
+            await plugin.on_group_message(self.chat_event())
+            plugin.application.record_vote.assert_awaited_once()
+            self.assertIs(plugin.application.record_vote.await_args.args[0], new)
+        finally:
+            release.set()
+            await asyncio.gather(handler, return_exceptions=True)
+
+    async def test_shutdown_rejects_commands_and_drains_start_before_close(self):
+        plugin = await self.make_plugin()
+        root = Path(plugin.settings.input_root) / "demo"
+        root.mkdir(parents=True)
+        (root / "one.png").write_bytes(b"fixture")
+        entered, release = asyncio.Event(), asyncio.Event()
+        read = plugin.store.list_candidates
+        plugin.application.sender = AsyncMock()
+        event = self.chat_event()
+        event.message_str = "/vote demo"
+        event.is_admin = lambda: True
+
+        async def blocked(session_id):
+            entered.set()
+            await release.wait()
+            return await read(session_id)
+
+        async def command():
+            return [item async for item in plugin.vote_command(event)]
+
+        plugin.store.list_candidates = blocked
+        start = asyncio.create_task(command())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            shutdown = asyncio.create_task(plugin.terminate())
+            await asyncio.sleep(0)
+            event.message_str = "/vote list"
+            self.assertEqual(await command(), [])
+        finally:
+            release.set()
+            await asyncio.wait_for(start, 2)
+            await asyncio.wait_for(shutdown, 2)
+        self.assertIsNone(await plugin.session_manager.active_for_group("g1"))
+        plugin.application.sender.assert_not_awaited()
+        await plugin.store.initialize()
+        self.assertEqual(await plugin.store.list_incomplete_sessions(), [])
+        self.assertEqual((await plugin.store.latest_session_for_group("g1")).status, SessionStatus.CANCELLED)
+
+    async def test_shutdown_drains_paused_probe_and_rejects_new_messages(self):
+        plugin = await self.make_plugin()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = plugin.store.latest_session_for_group
+        await plugin.store.save_session(Session("s", "AAAA", "g1", "umo", "demo", "", SessionStatus.PAUSED))
+
+        async def probe(group_id):
+            entered.set()
+            await release.wait()
+            return await original(group_id)
+
+        plugin.store.latest_session_for_group = AsyncMock(side_effect=probe)
+        plugin.store.list_candidates = AsyncMock(return_value=[])
+        handler = asyncio.create_task(plugin.on_group_message(self.chat_event()))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            shutdown = asyncio.create_task(plugin.terminate())
+            await asyncio.sleep(0)
+            self.assertFalse(shutdown.done())
+            await asyncio.wait_for(plugin.on_group_message(self.chat_event()), 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(handler, 1)
+        await asyncio.wait_for(shutdown, 1)
+        await plugin.on_group_message(self.chat_event())
+        plugin.store.latest_session_for_group.assert_awaited_once()
+        plugin.store.list_candidates.assert_not_awaited()
+
     async def test_cutoff_waits_for_admitted_handlers_and_cancelled_handlers_release_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -223,19 +379,17 @@ class VoteFinalizationTest(unittest.IsolatedAsyncioTestCase):
                 await app.sessions.start(session, runner)
                 managed = await app.sessions.active_for_group("g1")
                 await asyncio.wait_for(window_ready.wait(), 2)
-                original_attention = plugin._group_needs_attention
+                original_list = plugin.store.list_candidates
+                reads = []
 
-                async def blocked_attention(group_id):
+                async def blocked_list(session_id):
+                    reads.append(session_id)
                     entered.set()
                     await release.wait()
-                    return await original_attention(group_id)
+                    return await original_list(session_id)
 
-                plugin._group_needs_attention = blocked_attention
-                event = SimpleNamespace(
-                    message_str="3", created_at=time.time(),
-                    message_obj=SimpleNamespace(group_id="g1", self_id="bot", message_id="m1",
-                                                sender=SimpleNamespace(user_id="u1", nickname="voter")),
-                )
+                plugin.store.list_candidates = blocked_list
+                event = self.chat_event()
                 tasks.append(asyncio.create_task(plugin.on_group_message(event)))
                 await asyncio.wait_for(entered.wait(), 2)
                 cancelled = asyncio.create_task(plugin.on_group_message(event))
@@ -243,10 +397,13 @@ class VoteFinalizationTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 cancelled.cancel()
                 await asyncio.gather(cancelled, return_exceptions=True)
-                await app.finish("g1")
+                await app.finish("g1", umo="umo")
                 await asyncio.wait_for(cutoff_seen.wait(), 2)
                 self.assertFalse(managed.task.done())
                 self.assertEqual(session.status, SessionStatus.FINALIZING)
+                # 重放截止前的时间戳也不能让新到的处理器加入结算。
+                await asyncio.wait_for(plugin.on_group_message(event), 1)
+                self.assertEqual(reads, [session.id, session.id])
                 release.set()
                 await asyncio.wait_for(tasks[0], 2)
                 await asyncio.wait_for(managed.task, 2)

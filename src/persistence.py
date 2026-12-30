@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict
+from datetime import datetime, timezone
 import re
 import sqlite3
 import uuid
@@ -134,6 +135,10 @@ CREATE TABLE IF NOT EXISTS sync_items (
     outcome TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 """ + VOTES_TABLE_SCHEMA
+
+
+class CommittedStartCancelled(asyncio.CancelledError):
+    """开场已落库，取消后不得重复消费该次预热。"""
 
 
 class SQLiteStore:
@@ -719,7 +724,17 @@ class SQLiteStore:
 
     async def create_session(self, session, candidates, bindings):
         async with self._lock:
-            await self._finish_write(self._create_session_sync, session, candidates, bindings)
+            try:
+                await self._finish_write(self._create_session_sync, session, candidates, bindings)
+            except asyncio.CancelledError as exc:
+                # _finish_write 已等到工作线程提交成功，持锁补记终态后才允许恢复查询。
+                session.status = SessionStatus.CANCELLED
+                session.finished_at = datetime.now(timezone.utc).isoformat()
+                try:
+                    await self._finish_write(self._save_session_sync, session)
+                except asyncio.CancelledError:
+                    pass  # 重复取消时写入也已完成。
+                raise CommittedStartCancelled() from exc
 
     def _create_session_sync(self, session, candidates, bindings):
         with self._require_connection() as db:

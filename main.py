@@ -117,6 +117,7 @@ class ImageVotePlugin(Star):
         # 报告读取、生成与清理的守卫在插件生命周期内只建一次，配置热更新重建应用层时继续沿用。
         self.report_activity = _activity_module.ReportActivity()
         self._session_probe_cache: Dict[str, float] = {}
+        self._closing = False
         self._config_checked_at = 0.0
         self._maintenance_task = None
         self.preheat = _preheat_service.PreheatService(self)
@@ -363,6 +364,16 @@ class ImageVotePlugin(Star):
 
     @filter.command("vote")
     async def vote_command(self, event: Any):
+        if self._closing:
+            return
+        # 仅等待命令实际执行，不持有守卫等待框架发送回复。
+        with self.session_manager.operation():
+            replies = [reply async for reply in self._execute_vote_command(event)]
+        for reply in replies:
+            if not self._closing:
+                yield reply
+
+    async def _execute_vote_command(self, event: Any):
         """Parse commands at the edge and delegate state changes to VoteApplication."""
         self._ensure_config()
         command, argument_text = self._parse_command(get_event_text(event))
@@ -540,6 +551,8 @@ class ImageVotePlugin(Star):
 
     @filter.event_message_type(EventMessageType.GROUP_MESSAGE)
     async def on_group_message(self, event: Any):
+        if self._closing:
+            return None
         group_id = get_group_id(event)
         sender_id = get_sender_id(event)
         if sender_id and sender_id == get_self_id(event):
@@ -550,7 +563,7 @@ class ImageVotePlugin(Star):
         self._ensure_config_throttled()
         with self.application.vote_activity.receiving(group_id):
             decision = await self._collect_group_vote(event, group_id, sender_id, stamp)
-        if decision is not None and self.settings.ack_vote:
+        if decision is not None and not self._closing and self.settings.ack_vote:
             respond = getattr(event, "send", None)
             if callable(respond):
                 await respond(
@@ -559,16 +572,18 @@ class ImageVotePlugin(Star):
         return None
 
     async def _collect_group_vote(self, event, group_id, sender_id, stamp):
-        if not await self._group_needs_attention(group_id):
-            return None
-        managed = await self.session_manager.active_for_group(group_id)
+        # 在第一次让出事件循环前绑定场次。结算只等待已进入的消息，不再接纳新消息。
+        managed = self.session_manager.current_for_group(group_id)
         if managed is None:
-            persisted = await self.store.latest_session_for_group(group_id)
-            if persisted is None or persisted.status != SessionStatus.PAUSED:
+            session = await self._paused_session_for_group(group_id)
+            if session is None or self.session_manager.current_for_group(group_id) is not None:
                 return None
-            session = persisted
         else:
             session = managed.session
+            if session.status not in {SessionStatus.RUNNING, SessionStatus.PAUSED}:
+                return None
+        if self._closing or self.application.vote_activity.is_sealed(session):
+            return None
         umo = get_unified_message_origin(event)
         if not _session_manager_module.same_origin(session, umo):
             return None
@@ -576,7 +591,12 @@ class ImageVotePlugin(Star):
             logger.warning("忽略投票：事件缺少可靠的原始接收时间（session=%s）", session.short_id)
             return None
         candidates = await self.store.list_candidates(session.id)
-        if not candidates:
+        if not candidates or self._closing or self.session_manager.current_for_group(group_id) is not managed:
+            return None
+        # 截止前已进入的时间路由票由应用层按原始接收时间裁决。
+        if session.status not in {SessionStatus.RUNNING, SessionStatus.PAUSED} and not (
+            session.time_routing and session.status == SessionStatus.FINALIZING
+        ):
             return None
         active_candidate = self._active_candidate(session, candidates)
         decision = await self.application.record_vote(
@@ -601,33 +621,24 @@ class ImageVotePlugin(Star):
         self._config_checked_at = now
         self._ensure_config()
 
-    async def _group_needs_attention(self, group_id: str) -> bool:
-        """本群是否值得继续处理这条消息：有活跃场次，或有可恢复的暂停场次。
-
-        既没有场次、又不在白名单里的群直接退出，避免每条群消息都做一次 SQLite 查询。
-        只缓存「没有场次」这个结论：场次一开始就会出现在内存里的活跃表，不受缓存影响。
-        结算中仍允许截止前已经进入收票流程的事件完成；封存后不再收票。
-        """
-        managed = await self.session_manager.active_for_group(group_id)
-        if managed is not None:
-            return managed.session.status in {SessionStatus.RUNNING, SessionStatus.PAUSED} or (
-                managed.session.time_routing and managed.session.status == SessionStatus.FINALIZING
-                and not self.application.vote_activity.is_sealed(managed.session)
-            )
+    async def _paused_session_for_group(self, group_id: str):
+        """只缓存无场次的结果，避免空闲群反复查询 SQLite。"""
         if self.settings.allowed_group_ids and group_id not in self.settings.allowed_group_ids:
-            return False
+            return None
         now = time.monotonic()
         checked_at = self._session_probe_cache.get(group_id)
         if checked_at is not None and now - checked_at < self.GROUP_SESSION_CACHE_SECONDS:
-            return False
+            return None
         session = await self.store.latest_session_for_group(group_id)
         if session is not None and session.status == SessionStatus.PAUSED:
             self._session_probe_cache.pop(group_id, None)
-            return True
+            return session
         self._session_probe_cache[group_id] = now
-        return False
+        return None
 
     async def terminate(self):
+        self._closing = True
+        self.session_manager.begin_shutdown()
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             await asyncio.gather(self._maintenance_task, return_exceptions=True)
@@ -635,6 +646,7 @@ class ImageVotePlugin(Star):
         if self.workspace_api is not None:
             await self.workspace_api.close()
         await self.session_manager.shutdown()
+        await self.application.vote_activity.wait_until_idle()
         await self.store.close()
 
     @staticmethod

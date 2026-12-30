@@ -174,7 +174,7 @@ class ApplicationTest(unittest.TestCase):
                 if candidate.display_index == 1:
                     vote_task = asyncio.create_task(application.record_vote(
                         session, candidates, "4", "u1", "Alice", candidate,
-                        stamp=MessageStamp(acknowledged_at),
+                        stamp=MessageStamp(acknowledged_at), umo="umo",
                     ))
                 return SendReceipt(acknowledged_at)
 
@@ -265,10 +265,10 @@ class ApplicationTest(unittest.TestCase):
                 await application.run_session(current_session, candidates, control)
             await application.sessions.start(session, runner)
             await asyncio.wait_for(first_sent.wait(), timeout=1)
-            await application.pause("g1")
+            await application.pause("g1", umo="umo")
             await asyncio.sleep(0.05)
             self.assertEqual(sent, [1])
-            await application.resume("g1")
+            await application.resume("g1", umo="umo")
             managed = await application.sessions.active_for_group("g1")
             await asyncio.wait_for(managed.task, timeout=2)
             self.assertEqual(sent, [1, 2])
@@ -300,7 +300,7 @@ class ApplicationTest(unittest.TestCase):
             session.final_grace_seconds = 0
             await store.save_session(session)
             await application.recover_incomplete_sessions()
-            recovered = await application.resume_recovered_session("g1")
+            recovered = await application.resume_recovered_session("g1", umo="umo")
             managed = await application.sessions.active_for_group("g1")
             await asyncio.wait_for(managed.task, timeout=1)
             self.assertEqual(recovered.current_index, 2)
@@ -326,7 +326,7 @@ class ApplicationTest(unittest.TestCase):
             async def sender(session, candidate, image_paths):
                 sent.append(candidate.display_index)
                 if candidate.display_index == 1:
-                    await application.finish("g1")
+                    await application.finish("g1", umo="umo")
 
             application = VoteApplication(config, ProjectService(input_root), store, SessionManager(), VoteRouter(), sender=sender)
             session = await application.prepare_session("g1", "umo", "demo")
@@ -362,7 +362,7 @@ class ApplicationTest(unittest.TestCase):
                 sent.append(candidate.display_index)
                 if candidate.display_index == 1:
                     asyncio.get_event_loop().call_later(
-                        0.05, lambda: asyncio.ensure_future(box["app"].finish("g1"))
+                        0.05, lambda: asyncio.ensure_future(box["app"].finish("g1", umo="umo"))
                     )
 
             application = VoteApplication(
@@ -414,7 +414,8 @@ class ApplicationTest(unittest.TestCase):
             await application.sessions.shutdown()
             self.assertEqual((await store.get_session(session.id)).status, SessionStatus.PAUSED)
 
-            resumed = await application.resume_recovered_session("g1")
+            application.sessions = SessionManager()  # 插件重载后使用新的管理器
+            resumed = await application.resume_recovered_session("g1", umo="umo")
             self.assertEqual(resumed.id, session.id)
             await application.sessions.shutdown()
             self.assertEqual((await store.get_session(session.id)).status, SessionStatus.PAUSED)
@@ -447,7 +448,7 @@ class ApplicationTest(unittest.TestCase):
             session = await application.start_session("g1", "umo", "demo")
             await asyncio.wait_for(entered.wait(), timeout=1)
 
-            stopped = await application.stop("g1")
+            stopped = await application.stop("g1", umo="umo")
             self.assertEqual(stopped.id, session.id)
             self.assertEqual((await store.get_session(session.id)).status, SessionStatus.CANCELLED)
             await store.close()
@@ -512,7 +513,7 @@ class ApplicationTest(unittest.TestCase):
             persisted = await store.get_session(session.id)
             self.assertIsNone(persisted.active_candidate_id)
             self.assertIsNone(persisted.active_character)
-            await application.stop("g1")
+            await application.stop("g1", umo="umo")
             await store.close()
 
         with tempfile.TemporaryDirectory() as directory:

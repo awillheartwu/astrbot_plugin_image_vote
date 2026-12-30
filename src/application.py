@@ -22,11 +22,11 @@ from .models import (
     Session, SessionStatus, Vote, VoteDecision, VoteSource, VoteWindow,
 )
 from .path_guard import PathGuard
-from .persistence import SQLiteStore
+from .persistence import CommittedStartCancelled, SQLiteStore
 from .project_service import ProjectService
 from .project_scanner import source_key
 from .reply_resolver import ReplyPayload
-from .session_manager import SessionAlreadyActiveError, SessionManager, SessionNotFoundError, require_origin, same_origin
+from .session_manager import SessionAlreadyActiveError, SessionManager, SessionManagerClosed, SessionNotFoundError, require_origin, same_origin
 from .report_generator import CleanupResult, PLUGIN_NAME, REPORT_MARKER, ReportCleanupService
 from .report_activity import ReportActivity
 from .statistics_service import calculate_statistics
@@ -97,10 +97,10 @@ class VoteApplication:
         options = self.projects.resolve_options(project_name)
         recursive = bool(options.get("recursive", self.config.recursive_scan))
         snapshot = self.projects.inspect(project_name, recursive)
-        if not snapshot.candidates:
-            raise ValueError("project contains no supported images")
         if preheat is not None:
             preheat.validate(snapshot)
+        if not snapshot.candidates:
+            raise ValueError("project contains no supported images")
         assigned = assign_characters(snapshot.candidates)
         bindings = {item.session_character_id: preheat.bindings[source_key(original)]
                     for original, item in zip(snapshot.candidates, assigned)} if preheat else {}
@@ -162,18 +162,30 @@ class VoteApplication:
 
     async def start_session(self, group_id: str, umo: str, project_name: str, preheat=None,
                               gender_filter="all", interval_seconds=None) -> Session:
-        if self.sender is None:
-            raise RuntimeError("a platform sender is required to start a session")
-        session = await self.prepare_session(group_id, umo, project_name, preheat, gender_filter, interval_seconds)
-        try:
-            await self._start_existing_session(session)
-        except SessionAlreadyActiveError:
-            session.status = SessionStatus.CANCELLED
-            session.error_message = "another session became active for this group"
-            session.finished_at = utc_now()
-            await self.store.save_session(session)
-            raise
-        return session
+        with self.sessions.operation():
+            if self.sender is None:
+                raise RuntimeError("a platform sender is required to start a session")
+            session = await self.prepare_session(group_id, umo, project_name, preheat, gender_filter, interval_seconds)
+            try:
+                await self._start_existing_session(session)
+            except (SessionAlreadyActiveError, SessionManagerClosed, asyncio.CancelledError) as exc:
+                session.status = SessionStatus.CANCELLED
+                session.error_message = str(exc) or "session start cancelled"
+                session.finished_at = utc_now()
+                # A second cancellation must not interrupt the compensating write,
+                # including time spent waiting for SQLite's lock.
+                cleanup = asyncio.create_task(self.store.save_session(session))
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                cleanup.result()
+                if cancelled:
+                    raise CommittedStartCancelled() from exc
+                raise
+            return session
 
     async def _start_existing_session(self, session: Session, finish_immediately: bool = False) -> None:
         candidates = await self.store.list_candidates(session.id)
@@ -190,7 +202,7 @@ class VoteApplication:
         session.status = SessionStatus.RUNNING
         session.started_at = session.started_at or utc_now()
         session.finished_at = None
-        self.vote_activity.reopen(session.group_id)
+        self.vote_activity.reopen(session.group_id, session.id)
         await self.store.save_session(session)
         logger.info(
             "session %s 开始轮播：从第 %d 张继续，共 %d 张，间隔 %d 秒",
@@ -315,7 +327,7 @@ class VoteApplication:
                     if session.time_routing and candidate.send_status == SendStatus.SENT else None
                 )
                 await self.store.save_send_progress(session, group, window)
-                self.vote_activity.finish_send(session.group_id)
+                self.vote_activity.finish_send(session.group_id, session.id)
                 limit = self.config.send_failure_pause_threshold
                 if limit and consecutive_failures >= limit:
                     await self._pause_after_send_failures(session, consecutive_failures)
@@ -408,12 +420,12 @@ class VoteApplication:
             logger.error("session %s 运行失败：%s", session.short_id, exc)
             raise
         finally:
-            self.vote_activity.finish_send(session.group_id)
+            self.vote_activity.finish_send(session.group_id, session.id)
 
     async def _cancel_session(self, session: Session) -> None:
         session.status = SessionStatus.CANCELLED
         session.finished_at = utc_now()
-        self.vote_activity.finish_send(session.group_id)
+        self.vote_activity.finish_send(session.group_id, session.id)
         if session.time_routing:
             await self.store.close_vote_windows(session.id, session.finished_at)
         await self.vote_activity.seal(session)
@@ -551,7 +563,8 @@ class VoteApplication:
             await self._cancel_session(session)
             return session
         session = await self.sessions.stop(group_id, umo)
-        await self._cancel_session(session)
+        if session.status != SessionStatus.CANCELLED:
+            await self._cancel_session(session)
         logger.info("session %s 已停止并保留已收投票（进度 %d/%d）", session.short_id, session.current_index, session.candidate_count)
         return session
 
@@ -891,14 +904,15 @@ class VoteApplication:
         stamp: Optional[MessageStamp] = None,
         umo: str = "",
     ) -> Optional[VoteDecision]:
-        if not same_origin(session, umo):
+        if not same_origin(session, umo) or self.vote_activity.is_sealed(session):
             return None
         with self.vote_activity.receiving(session.group_id):
             stamp = stamp or MessageStamp(utc_now())
-            if await self.vote_activity.wait_for_send(session.group_id):
-                candidates = await self.store.list_candidates(session.id)
+            waited = await self.vote_activity.wait_for_send(session.group_id)
             if self.vote_activity.is_sealed(session):
                 return None
+            if waited:
+                candidates = await self.store.list_candidates(session.id)
             return await self._record_vote(
                 session, candidates, text, voter_id, voter_name, active_candidate, reply, message_id, stamp,
             )
@@ -908,6 +922,10 @@ class VoteApplication:
     ) -> Optional[VoteDecision]:
         if not voter_id:
             return None
+        if session.time_routing and reply is None:
+            windows = await self.store.list_vote_windows(session.id)
+            active_candidate = resolve_window(windows, {item.id: item for item in candidates}, stamp)
+        # 读取窗口时可能刚好进入结算，读取后再核对截止时间和路由状态。
         routing_session = session
         if session.time_routing:
             if (session.started_at and stamp.received_at < session.started_at) or (
@@ -918,8 +936,6 @@ class VoteApplication:
             if session.status == SessionStatus.FINALIZING:
                 routing_session = replace(session, status=SessionStatus.RUNNING)
             if reply is None:
-                windows = await self.store.list_vote_windows(session.id)
-                active_candidate = resolve_window(windows, {item.id: item for item in candidates}, stamp)
                 routing_session = replace(
                     routing_session,
                     active_character=character_of(active_candidate) if active_candidate is not None else None,
@@ -938,6 +954,8 @@ class VoteApplication:
             if quoted.send_status != SendStatus.SENT or not quoted.sent_at or not after_image(stamp, quoted, quoted.sent_at):
                 logger.info("忽略引用投票：消息早于被引用图片或图片未成功发送（session=%s）", session.short_id)
                 return None
+        if self.vote_activity.is_sealed(session):
+            return None
         now = utc_now()
         result = await self.store.apply_vote(
             Vote(

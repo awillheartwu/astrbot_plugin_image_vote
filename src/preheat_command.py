@@ -3,6 +3,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .persistence import CommittedStartCancelled
+from .session_manager import SessionManagerClosed
+
 
 USAGE = "用法：/vote preheat [preview] <项目名> [--work <外部作品ID>]"
 
@@ -132,6 +135,10 @@ class PreheatCommand:
         self.starting.add(path)
         try:
             session = await start(group_id, umo, project, preheat=confirmed)
+        except (CommittedStartCancelled, SessionManagerClosed):
+            if self.pending.get(path) is entry:
+                del self.pending[path]
+            raise
         except ValueError as exc:
             if not str(exc).startswith("项目已变化"):
                 raise

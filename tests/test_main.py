@@ -236,6 +236,7 @@ class MainTest(unittest.TestCase):
     def test_finalizing_sessions_stop_processing_group_messages(self):
         class ChatEvent:
             message_str = "10"
+            unified_msg_origin = "umo"
 
             def get_group_id(self):
                 return "g1"
@@ -405,8 +406,8 @@ class MainTest(unittest.TestCase):
         self.assertEqual(get_sender_display_name(event("。", "黑白星", with_raw=False)), "。")
 
 
-class DefaultDataLayoutTest(unittest.TestCase):
-    def test_blank_output_resolves_under_plugin_data_without_moving_custom_path(self):
+class DefaultDataLayoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_blank_output_resolves_under_plugin_data_without_moving_custom_path(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

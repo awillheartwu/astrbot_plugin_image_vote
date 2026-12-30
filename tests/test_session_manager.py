@@ -6,6 +6,20 @@ from src.session_manager import SessionManager
 
 
 class SessionManagerTest(unittest.TestCase):
+    def test_immediate_shutdown_and_stop_release_group_before_first_runner_step(self):
+        async def scenario():
+            manager = SessionManager()
+            for action in ("stop", "shutdown"):
+                session = Session(action, "AAAA", "g1", "umo", "demo", "")
+                await manager.start(session, lambda *_: asyncio.Event().wait())
+                if action == "shutdown":
+                    await manager.shutdown()
+                else:
+                    await manager.stop("g1", umo="umo")
+                self.assertIsNone(await manager.active_for_group("g1"))
+
+        asyncio.run(scenario())
+
     def test_shutdown_cancels_runner_and_releases_group(self):
         async def scenario():
             manager = SessionManager()

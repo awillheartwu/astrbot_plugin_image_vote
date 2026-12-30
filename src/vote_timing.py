@@ -112,6 +112,7 @@ def vote_wins(new: Vote, old: Vote, policy: str) -> bool:
 class _GroupActivity:
     pending: int = 0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
+    current_session: Optional[str] = None
     sealed_session: Optional[str] = None
     sending: Optional[asyncio.Event] = None
 
@@ -140,23 +141,35 @@ class VoteActivity:
             if not group.pending:
                 group.idle.set()
 
-    def reopen(self, group_id):
-        self._group(group_id).sealed_session = None
+    async def wait_until_idle(self):
+        """插件停止接纳群消息后，等待在途读写退出再关闭存储。"""
+        for group in list(self._groups.values()):
+            while group.pending:
+                await group.idle.wait()
+
+    def reopen(self, group_id, session_id=None):
+        group = self._group(group_id)
+        group.current_session = session_id
+        group.sealed_session = None
 
     def is_sealed(self, session):
-        return self._group(session.group_id).sealed_session == session.id
+        group = self._group(session.group_id)
+        return group.sealed_session == session.id or group.current_session not in (None, session.id)
 
     async def seal(self, session):
         group = self._group(session.group_id)
-        while group.pending:
+        while group.pending and group.current_session in (None, session.id):
             await group.idle.wait()
-        group.sealed_session = session.id
+        if group.current_session in (None, session.id):
+            group.sealed_session = session.id
 
     def start_send(self, group_id):
         self._group(group_id).sending = asyncio.Event()
 
-    def finish_send(self, group_id):
+    def finish_send(self, group_id, session_id=None):
         group = self._group(group_id)
+        if session_id is not None and group.current_session not in (None, session_id):
+            return
         if group.sending is not None:
             group.sending.set()
             group.sending = None
